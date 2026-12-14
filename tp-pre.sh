@@ -1201,7 +1201,8 @@ WHY THIS EXISTS. A customer who runs Ceph (or OpenShift Data Foundation) has
 usually been sold, or has bought, a topology: one Ceph stretched over two
 sites, two clusters that replicate to each other, or two clusters that know
 nothing about each other. What the NetApp side has to promise depends on
-which one it is. This reads it from the cluster and states it in one line.
+which one it is, and the pre-assessment used to say nothing. This reads it
+from the cluster and states it in one line.
 
 HOW IT STAYS HONEST. Every read arrives as one of three states and they are
 never merged:
@@ -1220,7 +1221,7 @@ pre-engagement script runs on a machine that has no copy of the product, so
 this exact text is embedded in ``pre-engagement/tp-pre.sh`` and a test
 compares the two byte for byte. Edit it here, then re-embed.
 
-Nothing in this module is verified against a real Ceph stretch cluster.
+Nothing in this module has been measured against a real Ceph stretch cluster.
 It reads the documented fields of the Rook, ODF, csi-addons and Ramen APIs.
 """
 

@@ -79,7 +79,7 @@ set -uo pipefail
 readonly NS=tp-bench
 readonly OWNER_LABEL="app.kubernetes.io/managed-by=tp-bench"
 readonly RSYNC_FLAGS="-aH --numeric-ids --sparse --inplace --delete --stats --exclude=/trident_pvc_* --exclude=/.snapshot --exclude=/lost+found"
-DEFAULT_IMAGE="ghcr.io/calzdevops/trident-port:v1.2.12"
+DEFAULT_IMAGE="ghcr.io/calzdevops/trident-port:v1.3.10"
 
 BENCH=false
 YES=false

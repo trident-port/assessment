@@ -4,7 +4,7 @@
 the first step of planning a move of persistent volumes to NetApp Trident. It
 produces a report; you send us the report; nothing is installed.
 
-Version: v1.2.12
+Version: v1.3.10
 
 ## What it does
 
