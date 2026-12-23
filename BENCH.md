@@ -5,7 +5,7 @@ This is an optional step inside the assessment. It measures how fast a copy runs
 One command does all of it.
 
 ```sh
-./tp-pre.sh --bench --dest-sc <your Trident class>
+bash tp-pre.sh --bench --dest-sc <your Trident class>
 ```
 
 Three files work together. Keep them in the same directory.
@@ -40,7 +40,7 @@ The time of a volume comes from two measured numbers.
 - Bytes per second, from the large data.
 - Seconds per file, from the small data.
 
-Time = bytes divided by bytes per second, plus files times seconds per file. The estimate uses the real size and the real number of files of each volume from the assessment. The medium and the mixed data are used to adjust the two numbers. The report prints the error of that adjustment for every kind of data.
+Time = bytes divided by bytes per second, plus files times seconds per file. The estimate uses the provisioned capacity of each claim and its number of files, both from the assessment. The used size is shown for information only and prices nothing: on storage that compresses or deduplicates, what a filesystem reports can be many times less than what has to be copied. The medium and the mixed data are used to adjust the two numbers. The report prints the error of that adjustment for every kind of data.
 
 ## What it creates
 
@@ -105,25 +105,25 @@ You need `bash`, `python3`, and `kubectl` or `oc` logged in to the cluster. The 
 For an assessment with a file count for every volume, which makes the estimate more exact, run this:
 
 ```sh
-./tp-pre.sh --count-files --bench --dest-sc <your Trident class>
+bash tp-pre.sh --count-files --bench --dest-sc <your Trident class>
 ```
 
 To choose the source classes yourself:
 
 ```sh
-./tp-pre.sh --bench --dest-sc <your Trident class> --source-sc <class-1>,<class-2>
+bash tp-pre.sh --bench --dest-sc <your Trident class> --source-sc <class-1>,<class-2>
 ```
 
 To choose how much data is written:
 
 ```sh
-./tp-pre.sh --bench --dest-sc <your Trident class> --bench-size small
+bash tp-pre.sh --bench --dest-sc <your Trident class> --bench-size small
 ```
 
 If the cluster has no route to the internet, pass the image your mirror holds:
 
 ```sh
-./tp-pre.sh --bench --dest-sc <your Trident class> --bench-image <registry>/<path>/trident-port:<tag>
+bash tp-pre.sh --bench --dest-sc <your Trident class> --bench-image <registry>/<path>/trident-port:<tag>
 ```
 
 To see the plan without creating anything, run the measuring script alone without `--bench`:
@@ -132,13 +132,13 @@ To see the plan without creating anything, run the measuring script alone withou
 bash tp-bench.sh --source-sc <class-1>,<class-2> --dest-sc <your Trident class>
 ```
 
-All options are listed by `./tp-pre.sh --help`, `bash tp-bench.sh --help` and `python3 tp-estimate --help`.
+All options are listed by `bash tp-pre.sh --help`, `bash tp-bench.sh --help` and `python3 tp-estimate --help`.
 
 ## What the estimate contains
 
 The tables are added to the summary of the assessment, under the heading Migration times.
 
-- One row for each volume: size, number of files, and the time to copy it.
+- One row for each volume: provisioned size, number of files, and the time to copy it.
 - One row for each namespace: the time of a cold copy with the applications stopped, the time of the first copy of a live sync with the applications running, and the cutover window with 1 percent and with 10 percent of the files changed.
 - One block for the whole cluster with three scenarios: optimistic (16 copies at once), expected (4 at once) and pessimistic (everything one after another, plus 50 percent). It also names the largest volume, which sets the shortest possible total.
 - What was measured for each kind of data, with repetitions and spread, the error of the model, and where more copies at once stop giving more.
@@ -152,6 +152,16 @@ Every figure says where it comes from.
 
 If the number of files of a volume is unknown, that volume is priced as if it held the smallest files that were measured. This is the slow case. It is marked as assumed.
 
+## Without a measurement
+
+`tp-estimate` also works without `--bench`:
+
+```sh
+python3 tp-estimate --assessment tp-pre-<context>-<date>.json
+```
+
+No rate of your cluster is used then. Every volume is priced with reference rates in three speeds (fast, likely, slow) and every figure says **assumed**. An application that is stopped is never counted below the shortest stop measured with small volumes. Run `--bench` to replace the assumed rates with measured ones.
+
 ## What the estimate cannot tell
 
 - How much your applications write while the first copy runs. The cutover window is given for 1 and for 10 percent of the files changed. The real share is yours to judge.
@@ -160,9 +170,9 @@ If the number of files of a volume is unknown, that volume is priced as if it he
 - Whether a limit is the network or the array. The report says when the node is not the limit.
 - All simultaneous copies run in one pod on one node. Copies spread over several nodes may add up to more.
 
-## What to send back to NetApp
+## What to send back
 
-Send the archive `tp-pre-<context>-<date>.tgz`. It holds the assessment, the measurement and the tables. None of it holds data from your volumes. The files in it are:
+When it ends, send them to the person who asked you to run it: the archive `tp-pre-<context>-<date>.tgz`. It holds the assessment, the measurement and the tables. None of it holds data from your volumes. The files in it are:
 
 - the assessment: `.txt`, `.csv`, `.json` and the summary `.md`, which now ends with the migration times
 - the measurement: `tp-bench-<context>-<date>.json` and `.md`

@@ -9,7 +9,7 @@
 # migration would take. Every rate in those tables is a number this script
 # measured here, not a number from a brochure.
 #
-# Run it through tp-pre.sh (`./tp-pre.sh --bench --dest-sc <class>`) to get one
+# Run it through tp-pre.sh (`bash tp-pre.sh --bench --dest-sc <class>`) to get one
 # report, or on its own as below.
 #
 # IT CREATES THINGS. That is why it does nothing unless it is given --bench.
@@ -40,8 +40,8 @@
 #   whether the destination keeps file owners (NFSv4 may turn root into nobody)
 #
 # USAGE
-#   ./tp-bench.sh --source-sc sc-a,sc-b --dest-sc sc-dest            (shows the plan)
-#   ./tp-bench.sh --bench --source-sc sc-a,sc-b --dest-sc sc-dest   (runs it)
+#   bash tp-bench.sh --source-sc sc-a,sc-b --dest-sc sc-dest            (shows the plan)
+#   bash tp-bench.sh --bench --source-sc sc-a,sc-b --dest-sc sc-dest   (runs it)
 #
 # OPTIONS
 #   --bench              really create things and measure (without it: plan only)
@@ -337,13 +337,13 @@ collect() {  # k -> json array of copies
   done
   echo "[$out]"
 }
-finish_run() {  # pass profile k rep wall_ms ws we [extra json fields]
+finish_run() {  # pass profile k rep wall_ms ws wend [extra json fields]
   local smp; sample_line; smp=$($GEN sample "$SAMPLES" "$6" "$7")
   emit "{\"event\":\"run\",\"pass\":\"$1\",\"profile\":\"$2\",\"k\":$3,\"rep\":$4,\"wall_ms\":$5,\"copies\":$(collect "$3"),\"sample\":$smp${8:-}}"
 }
 
 run_units() {  # profile k rep
-  local P=$1 k=$2 rep=$3 n=${NU[$1]} j idx ws we
+  local P=$1 k=$2 rep=$3 n=${NU[$1]} j idx ws wend
   for j in $(seq 1 "$k"); do clean_dir "$DST$j"; done
   echo "TPB_PROGRESS $P x$k slice rep $rep"
   sample_line; ws=$(now_ms); PIDS=""
@@ -352,17 +352,17 @@ run_units() {  # profile k rep
     one_copy "$SRC/$P/${PFX[$P]}$(printf '%02d' "$idx")" "$DST$j" "$TMPD/r.$j" "${UF["$P:$idx"]}" "${UB["$P:$idx"]}"
   done
   # shellcheck disable=SC2086
-  wait $PIDS; we=$(now_ms)
-  finish_run unit "$P" "$k" "$rep" $((we - ws)) "$ws" "$we"
+  wait $PIDS; wend=$(now_ms)
+  finish_run unit "$P" "$k" "$rep" $((wend - ws)) "$ws" "$wend"
 }
 run_tree() {  # pass profile rep [pct] [extra]
-  local kind=$1 P=$2 rep=$3 ws we
+  local kind=$1 P=$2 rep=$3 ws wend
   echo "TPB_PROGRESS $P $kind rep $rep"
   sample_line; ws=$(now_ms); PIDS=""
   one_copy "$SRC/$P" "${DST}1" "$TMPD/r.1" "${TF[$P]}" "${TB[$P]}"
   # shellcheck disable=SC2086
-  wait $PIDS; we=$(now_ms)
-  finish_run "$kind" "$P" 1 "$rep" $((we - ws)) "$ws" "$we" "${5:-}"
+  wait $PIDS; wend=$(now_ms)
+  finish_run "$kind" "$P" 1 "$rep" $((wend - ws)) "$ws" "$wend" "${5:-}"
 }
 
 for P in large medium small; do
@@ -513,17 +513,17 @@ done
 
 # What the account must be allowed to do. All of it is asked before anything is made.
 MISSING=""
-need() {   # verb resource [namespace]
-  if [ -n "${3:-}" ]; then _a=$($K auth can-i "$1" "$2" -n "$3" 2>/dev/null)
-  else _a=$($K auth can-i "$1" "$2" 2>/dev/null); fi
+need() {   # verb resource [namespace] [subresource]
+  if [ -n "${3:-}" ]; then _a=$($K auth can-i "$1" "$2" ${4:+--subresource="$4"} -n "$3" 2>/dev/null)
+  else _a=$($K auth can-i "$1" "$2" ${4:+--subresource="$4"} 2>/dev/null); fi
   [ "$_a" = "yes" ] || MISSING="$MISSING
-    $1 $2${3:+ in namespace $3}"
+    $1 $2${4:+/$4}${3:+ in namespace $3}"
 }
 need create namespaces
 need delete namespaces
 need create persistentvolumeclaims "$NS"
 need create pods "$NS"
-need get pods/log "$NS"
+need get pods "$NS" log
 need get persistentvolumes
 if [ -n "$MISSING" ]; then
   die "the account is not allowed to do all of this:$MISSING
@@ -552,7 +552,7 @@ OUT_JSON="$OUT_DIR/tp-bench-${CTX}-${STAMP}.json"
 OUT_MD="$OUT_DIR/tp-bench-${CTX}-${STAMP}.md"
 WORK=$(mktemp -d "${TMPDIR:-.}/tp-bench.XXXXXX") || die "cannot create a work directory"
 
-# ---- the namespace: ours or nobody's ----------------------------------------
+# ---- the namespace: made by this script or not touched ----------------------------------------
 if $K get namespace "$NS" >/dev/null 2>&1; then
   mark=$($K get namespace "$NS" -o jsonpath='{.metadata.labels.app\.kubernetes\.io/managed-by}' 2>/dev/null)
   if [ "$mark" != "tp-bench" ]; then

@@ -12,6 +12,10 @@ beside the two files, with no product installed. It never contacts a cluster.
 
     python3 tp-estimate --assessment tp-pre-X.json --bench tp-bench-X.json
 
+Without --bench it prices every volume with reference rates, in three speeds
+(fast, likely, slow), and every figure says "assumed". Nothing of that mode is
+a measurement. Run tp-bench and give its file to replace the reference rates.
+
 THE MODEL. The time of one volume is two measured numbers, not one:
 
     seconds = bytes / (bytes per second)  +  files * (seconds per file)
@@ -20,8 +24,10 @@ The first number comes from the large-file profile, where the files are so few
 that only bytes count. The second comes from the small-file profile, where the
 cost of each file dominates. Both are fitted on every single-copy run that was
 measured, with the medium and the mixed profiles included, and the error of the
-fit is printed next to the result. A volume is priced with its real bytes and
-its real number of files, as the assessment read them.
+fit is printed next to the result. A volume is priced with its PROVISIONED
+capacity and its real number of files, as the assessment read them. The used
+size is information only: on storage that compresses or deduplicates, what a
+filesystem reports can be many times less than what has to be copied.
 
 Copies that run at the same time slow each other down. The slowdown of the
 bytes part is taken from the large-file runs at that number of copies, and the
@@ -77,6 +83,11 @@ class InputError(Exception):
 
 
 # ----------------------------------------------------------------- helpers --
+
+def is_unknown(value):
+    """tp-pre wrote that this was not read: the text is not a value, and never true."""
+    return isinstance(value, str) and value.startswith("unknown")
+
 
 def is_num(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -428,13 +439,17 @@ def read_pvcs(assessment, only_ns):
     pvcs = assessment.get("pvcs")
     if not isinstance(pvcs, list):
         raise InputError("the assessment has no list of claims (pvcs: %r)" % (pvcs,))
-    return [r for r in pvcs if not only_ns or r.get("namespace") in only_ns]
+    # A claim tp-pre marks as a leftover copy is not moved.
+    # A copy is a mapping. A text there says it was not read, so the claim stays.
+    return [r for r in pvcs if not isinstance(r.get("copy"), dict) and (not only_ns or r.get("namespace") in only_ns)]
 
 
 def file_count_of(row):
     """(files or None, basis text, lower_bound)."""
     fc = row.get("file_count")
     if isinstance(fc, dict) and is_num(fc.get("files")):
+        if fc.get("at_least"):
+            return fc["files"], "read: find could not read all of the volume, so this is a lower bound", True
         if fc.get("capped"):
             return fc["files"], "read: find stopped at its cap of %s files, so this is a lower bound" % fc.get("cap"), True
         return fc["files"], "read: find in the pod", False
@@ -454,19 +469,29 @@ def kind_of(avg_bytes):
 
 
 def volume_model(row, bench):
-    v = {"namespace": row.get("namespace"), "pvc": row.get("name"), "class": row.get("storage_class"),
+    said = row.get("explanation")
+    said = said if isinstance(said, dict) else {}
+    names = said.get("named_by") or said.get("in_text")        # either way its stop is its own
+    named = bool(names) and not str(names).startswith("unknown")
+    idle = said.get("not_in_use") is True
+    blind = str(row.get("mounted_by", "")).startswith("unknown")        # the pods were not read
+    # An idle claim whose namers were not all read keeps a stop of its own too.
+    v = {"if_started": named or (idle and bool(said.get("namers_unread"))),  # its own stop, never in a total
+         "idle": idle and not named and not said.get("namers_unread"),       # copied, stops nothing
+         "blind": blind,
+         "namespace": row.get("namespace"), "pvc": row.get("name"), "class": row.get("storage_class"),
          "mode": row.get("volume_mode") or "Filesystem", "notes": []}
-    used = row.get("used_bytes")
-    if is_num(used):
-        v["used"], v["used_basis"] = float(used), "read: kubelet stats"
+    # "size" prices the volume: the provisioned capacity. "used" is shown for information.
+    size = row.get("capacity_bytes")
+    if not is_num(size):
+        size = row.get("requested_bytes")
+    if is_num(size):
+        v["size"], v["size_basis"] = float(size), "read: provisioned capacity"
     else:
-        req = row.get("requested_bytes")
-        if is_num(req):
-            v["used"], v["used_basis"] = float(req), "assumed: used size unknown, the requested size is used as an upper bound"
-            v["notes"].append("used size unknown")
-        else:
-            v["used"], v["used_basis"] = None, "unknown"
-            v["notes"].append("size unknown: not in the totals")
+        v["size"], v["size_basis"] = None, "unknown"
+        v["notes"].append("size unknown: not in the totals")
+    used = row.get("used_bytes")
+    v["used"] = float(used) if is_num(used) else None
     files, fbasis, lower = file_count_of(row)
     v["files"], v["files_basis"] = files, fbasis
     v["files_priced"] = files
@@ -476,26 +501,26 @@ def volume_model(row, bench):
     if v["mode"] == "Block":
         v["kind"], v["kind_basis"] = "block", "read: raw block volume, copied end to end"
         v["files"], v["files_basis"], v["files_priced"] = None, "n/a: raw block volume", 0
-    elif v["used"] is None:
+    elif v["size"] is None:
         v["kind"], v["kind_basis"] = "unknown", "unknown"
     elif files is None:
         v["pessimistic"] = True
-        v["files_priced"] = v["used"] / bench.avg_small
+        v["files_priced"] = v["size"] / bench.avg_small
         v["kind"] = "small files (assumed)"
         v["kind_basis"] = ("assumed: number of files unknown, priced as the smallest files measured (the slow case): "
                            "files taken as size / %s" % human_bytes(bench.avg_small))
         v["notes"].append("files unknown: pessimistic profile")
-    elif v["used"] == 0 or files == 0:
+    elif v["size"] == 0 or files == 0:
         v["kind"], v["kind_basis"] = "empty", "read: no data"
     else:
-        v["kind"] = kind_of(v["used"] / files)
-        v["kind_basis"] = "read: %s per file on average" % human_bytes(v["used"] / files)
+        v["kind"] = kind_of(v["size"] / files)
+        v["kind_basis"] = "read: %s per file on average" % human_bytes(v["size"] / files)
     return v
 
 
 def copy_seconds(v, bench, k):
     """(seconds or None, text, basis) for one claim copied while k copies run."""
-    if v["used"] is None or v["kind"] == "unknown":
+    if v["size"] is None or v["kind"] == "unknown":
         return None, "unknown", BASIS_UNKNOWN
     m, basis, text = bench.model_for(v["class"])
     if m is None:
@@ -506,7 +531,7 @@ def copy_seconds(v, bench, k):
     fs, b2 = bench.slowdown(v["class"], "small", k)
     if fb is None or fs is None:
         return None, "no measurement with %d copies at once" % k, BASIS_UNKNOWN
-    secs = v["used"] * m.a * fb + v["files_priced"] * m.c * fs + FIXED_OVERHEAD_SECONDS
+    secs = v["size"] * m.a * fb + v["files_priced"] * m.c * fs + FIXED_OVERHEAD_SECONDS
     if BASIS_ASSUMED in (basis, b1, b2) or v["pessimistic"]:
         basis = BASIS_ASSUMED
     else:
@@ -517,17 +542,21 @@ def copy_seconds(v, bench, k):
 
 def window_seconds(v, bench, pct):
     """Seconds of the last pass of a live copy, with pct percent of the data changed."""
-    if v["used"] is None or v["kind"] == "unknown":
+    if v["blind"]:
+        return None, BASIS_UNKNOWN
+    if v["idle"]:
+        return 0.0, BASIS_READ
+    if v["size"] is None or v["kind"] == "unknown":
         return None, BASIS_UNKNOWN
     m, basis, _ = bench.model_for(v["class"])
     if m is None:
         return None, BASIS_UNKNOWN
     if v["kind"] == "block":
         # a block volume is copied again end to end; there is no walk to save
-        return v["used"] * m.a, basis
+        return v["size"] * m.a, basis
     if m.walk_per_file is None:
         return None, BASIS_UNKNOWN
-    t = delta_seconds(m, v["used"], v["files_priced"], pct)
+    t = delta_seconds(m, v["size"], v["files_priced"], pct)
     return t, (BASIS_ASSUMED if (v["pessimistic"] or basis != BASIS_MEASURED) else BASIS_MEASURED)
 
 
@@ -569,6 +598,113 @@ def simulate(jobs, slots, ks):
 
 # ------------------------------------------------------------------ tables --
 
+# ------------------------------------------------------------ without bench --
+
+SPEEDS = ("fast", "likely", "slow")
+# (fast, likely, slow), one claim. Lab measurements or choices, none from this cluster.
+REF_MIBS = (80.0, 47.0, 27.0)
+REF_CREATE_FPS = (200.0, 85.0, 50.0)
+REF_COMPARE_FPS = (2800.0, 1000.0, 500.0)
+REF_AVG_FILE_BYTES = 210000.0        # when the file count is unknown, a choice
+REF_CHANGE_PCT = 5.0                 # changed per day, a choice
+REF_PREAMBLE_FPS = 500
+REF_DEST_SECONDS = 46
+# Shortest stop measured with small volumes: live-sync 1m44s, stopped copy 3m20s.
+REF_FLOOR_LIVE_SYNC = 104
+REF_FLOOR_COPY = 200
+REF_LAG_HOURS = 1.0
+
+
+def reference_volume(v):
+    """(copy seconds, stopped-copy window, live-sync window), each (fast, likely, slow)."""
+    size, block = v["size"], v["mode"] == "Block"
+    if size is None:
+        return None
+    copy_s, cold, live = [], [], []
+    for i in range(3):
+        files = 0.0 if block else (v["files"] if v["files"] is not None else size / REF_AVG_FILE_BYTES)
+        secs = max(size / (REF_MIBS[i] * MIB), files / REF_CREATE_FPS[i]) + files / REF_PREAMBLE_FPS
+        secs += FIXED_OVERHEAD_SECONDS + REF_DEST_SECONDS
+        copy_s.append(secs)
+        stopped = REF_FLOOR_COPY + secs - FIXED_OVERHEAD_SECONDS - REF_DEST_SECONDS
+        cold.append(0.0 if v["idle"] else stopped)
+        changed = size * (REF_CHANGE_PCT / 100.0) * (REF_LAG_HOURS / 24.0)
+        live.append(0.0 if v["idle"] else stopped if block else
+                    REF_FLOOR_LIVE_SYNC + files / REF_COMPARE_FPS[i] + changed / (REF_MIBS[i] * MIB))
+    if v["blind"]:
+        cold, live = [None] * 3, [None] * 3
+    return copy_s, cold, live
+
+
+def assumed(seconds):
+    return "unknown" if seconds is None else "%s (assumed)" % duration(seconds)
+
+
+def reference_build(assessment, opts):
+    rows = read_pvcs(assessment, opts.get("namespaces"))
+    vols = []
+    for r in rows:
+        v = volume_model(r, Bench({}))
+        v["ref"] = reference_volume(v)
+        vols.append(v)
+    by_ns = {}
+    for v in vols:
+        by_ns.setdefault(v["namespace"], []).append(v)
+
+    def total(group, part, i):
+        parts = [v["ref"][part][i] for v in group if v["ref"] and not (part and v["if_started"])]
+        return None if any(x is None for x in parts) else sum(parts)
+
+    namespaces = [{"namespace": ns, "pvcs": len(g), "unknown": sum(1 for v in g if not v["ref"]),
+                   "sums": [[total(g, part, i) for i in range(3)] for part in range(3)]}
+                  for ns, g in sorted(by_ns.items())]
+    cluster = []
+    priced = [v for v in vols if v["ref"]]
+    for k in (1, 4, 16):
+        cluster.append((k, [max(total(priced, 0, i) / k, max([v["ref"][0][i] for v in priced] or [0]))
+                            for i in range(3)]))
+    return {"volumes": vols, "namespaces": namespaces, "cluster": cluster}
+
+
+def reference_tables(res):
+    def heads(what):
+        return ["%s, %s" % (what, s) for s in SPEEDS]
+    vh = ["namespace", "pvc", "provisioned", "files"] + heads("copy time") + heads("downtime, stopped copy") + heads("downtime, live-sync")
+    vr = [[v["namespace"], v["pvc"], human_bytes(v["size"]) if v["size"] is not None else "unknown",
+           "unknown" if v["files"] is None else "%d" % v["files"]] +
+          [assumed(v["ref"][p][i] if v["ref"] else None) for p in range(3) for i in range(3)] for v in res["volumes"]]
+    nh = ["namespace", "pvcs", "volumes without a size"] + heads("copy time") + heads("downtime, stopped copy") + heads("downtime, live-sync")
+    nr = [[n["namespace"], n["pvcs"], n["unknown"]] + [assumed(n["sums"][p][i]) for p in range(3) for i in range(3)]
+          for n in res["namespaces"]]
+    ch = ["copies at once"] + heads("total copy time")
+    cr = [[k] + [assumed(t) for t in times] for k, times in res["cluster"]]
+    return {"cluster": (ch, cr), "namespaces": (nh, nr), "volumes": (vh, vr)}
+
+
+def render_reference_md(res, meta):
+    tables = reference_tables(res)
+    out = ["# Migration time estimate, without a measurement", "",
+           "Generated %s from `%s`. No rate was measured: every time is **assumed** from reference rates." % (
+               meta["generated"], meta["assessment"]), "",
+           "Copy time runs with the applications up (except a stopped copy). A claim not in use now adds no downtime to a total. "
+           "A named one needs the downtime of its own row if it is started. "
+           "Downtime is the time an application "
+           "is stopped. The two are never added. Downtime adds the volumes of a namespace one after another. "
+           "A volume never stops for less than the shortest stop measured with small volumes: "
+           "%d s live-sync, %d s stopped copy." % (REF_FLOOR_LIVE_SYNC, REF_FLOOR_COPY), "",
+           "## Rates assumed (fast / likely / slow)", "",
+           "- bytes: %s MiB/s per copy" % " / ".join("%g" % x for x in REF_MIBS),
+           "- files created: %s per second" % " / ".join("%g" % x for x in REF_CREATE_FPS),
+           "- files compared in the last pass: %s per second" % " / ".join("%g" % x for x in REF_COMPARE_FPS),
+           "- unknown file count: one file per {:,.0f} bytes".format(REF_AVG_FILE_BYTES),
+           "- data changed per day: %g percent, the last pass carries %g hour of it" % (REF_CHANGE_PCT, REF_LAG_HOURS),
+           "", "All times are based on provisioned capacity.", "",
+           "## Whole cluster", "", md_table(*tables["cluster"]), "",
+           "## By namespace", "", md_table(*tables["namespaces"]), "",
+           "## By volume", "", md_table(*tables["volumes"]), ""]
+    return "\n".join(out)
+
+
 def build(assessment, bench_doc, opts):
     bench = Bench(bench_doc)
     rows = read_pvcs(assessment, opts.get("namespaces"))
@@ -604,19 +740,21 @@ def build(assessment, bench_doc, opts):
         known = [v for v in group if v["t1"] is not None]
         cold_exp = simulate([v["tk"] for v in known], k_exp, ks) if k_exp else None
         cold_one = sum(v["t1"] for v in known) if k_one else None
-        row = {"namespace": ns, "pvcs": len(group), "used": sum(v["used"] or 0 for v in group),
+        active = [v for v in known if not v["idle"] and not v["if_started"]]
+        stop_exp = None if any(v["blind"] for v in group) or not k_exp else simulate([v["tk"] for v in active], k_exp, ks)
+        row = {"namespace": ns, "pvcs": len(group), "size": sum(v["size"] or 0 for v in group),
                "files": sum((v["files_priced"] or 0) for v in group),
                "unknown_volumes": len(group) - len(known),
                "cold_expected": cold_exp, "cold_serial": cold_one,
-               "cold_downtime_expected": None if cold_exp is None else cold_exp + CUTOVER_OVERHEAD_SECONDS,
+               "cold_downtime_expected": None if stop_exp is None else stop_exp + CUTOVER_OVERHEAD_SECONDS if active else 0.0,
                "initial_livesync": cold_exp}
         for pct in DELTA_PCTS:
-            parts = [v["w%d" % pct] for v in group]
+            parts = [v["w%d" % pct] for v in group if not v["if_started"]]
             if any(p is None for p in parts):
                 row["window%d" % pct] = None
                 row["window%d_basis" % pct] = BASIS_UNKNOWN
             else:
-                row["window%d" % pct] = sum(parts) + CUTOVER_OVERHEAD_SECONDS
+                row["window%d" % pct] = sum(parts) + CUTOVER_OVERHEAD_SECONDS if any(not v["idle"] and not v["if_started"] for v in group) else 0.0
                 bs = [v["w%d_basis" % pct] for v in group]
                 row["window%d_basis" % pct] = BASIS_ASSUMED if BASIS_ASSUMED in bs else BASIS_MEASURED
         ns_rows.append(row)
@@ -642,7 +780,7 @@ def build(assessment, bench_doc, opts):
         scenarios.append({
             "scenario": name, "k": k, "total": total,
             "critical": None if crit is None else {"namespace": crit[1]["namespace"], "pvc": crit[1]["pvc"],
-                                                   "seconds": crit[0], "used": crit[1]["used"]},
+                                                   "seconds": crit[0], "size": crit[1]["size"]},
             "basis": BASIS_ASSUMED if n_assumed else BASIS_MEASURED,
             "assumed_volumes": n_assumed, "volumes": len(times),
             "unknown_volumes": sum(1 for (t, _x, _b), _v in times if t is None),
@@ -691,28 +829,28 @@ def cell_time(seconds, basis):
 
 
 def pvc_table(res):
-    head = ["namespace", "pvc", "class", "used", "files", "kind", "copy time, 1 copy at a time",
+    head = ["namespace", "pvc", "class", "provisioned", "files", "kind", "copy time, 1 copy at a time",
             "copy time, %s at once" % (res["k"]["expected"] or "n/a"), "basis"]
     rows = []
     for v in res["volumes"]:
         files = "unknown" if v["files"] is None else "%d" % v["files"]
         if v["files"] is None and v["mode"] == "Block":
             files = "n/a (block)"
-        rows.append([v["namespace"], v["pvc"], v["class"], human_bytes(v["used"]) if v["used"] is not None else "unknown",
+        rows.append([v["namespace"], v["pvc"], v["class"], human_bytes(v["size"]) if v["size"] is not None else "unknown",
                      files, v["kind"], cell_time(v["t1"], v["t1_basis"]), cell_time(v["texp"], v["texp_basis"]),
-                     "size: %s. files: %s. kind: %s. rate: %s" % (v["used_basis"], v["files_basis"], v["kind_basis"], v["texp_text"])])
+                     "size: %s. used: %s. files: %s. kind: %s. rate: %s" % (v["size_basis"], human_bytes(v["used"]), v["files_basis"], v["kind_basis"], v["texp_text"])])
     return head, rows
 
 
 def ns_table(res):
-    head = ["namespace", "pvcs", "used", "cold copy, expected (apps stopped)", "cold copy, one volume at a time",
+    head = ["namespace", "pvcs", "provisioned", "cold copy, expected (apps stopped)", "cold copy, one volume at a time",
             "downtime of a cold copy, expected", "live-sync first copy (apps running)",
             "live-sync cutover window, 1 percent changed", "live-sync cutover window, 10 percent changed", "basis"]
     rows = []
     for n in res["namespaces"]:
         def t(x, basis=BASIS_MEASURED):
             return cell_time(x, basis) if x is not None else "unknown"
-        rows.append([n["namespace"], n["pvcs"], human_bytes(n["used"]), t(n["cold_expected"]), t(n["cold_serial"]),
+        rows.append([n["namespace"], n["pvcs"], human_bytes(n["size"]), t(n["cold_expected"]), t(n["cold_serial"]),
                      t(n["cold_downtime_expected"]), t(n["initial_livesync"]),
                      t(n["window1"], n["window1_basis"]), t(n["window10"], n["window10_basis"]),
                      "window = a pass over the whole tree + the changed share copied + %d s to stop and start "
@@ -736,7 +874,7 @@ def cluster_table(res):
         label = s["basis"] if not s.get("assumed_volumes") else "measured rates, %d of %d volumes assumed" % (
             s["assumed_volumes"], s["volumes"])
         rows.append([s["scenario"], s["k"], cell_time(s["total"], label),
-                     "%s/%s (%s)" % (c["namespace"], c["pvc"], human_bytes(c["used"])) if c else "n/a",
+                     "%s/%s (%s)" % (c["namespace"], c["pvc"], human_bytes(c["size"])) if c else "n/a",
                      duration(c["seconds"]) if c else "n/a", share, s["text"] + extra])
     return head, rows
 
@@ -820,9 +958,9 @@ def render_md(res, meta):
         out += ["## Read this first", ""] + ["- " + n for n in res["notes"]] + [""]
     vols = res["volumes"]
     nfiles = sum(1 for v in vols if v["pessimistic"])
-    nused = sum(1 for v in vols if v["used"] is None or "assumed" in v["used_basis"])
+    nused = sum(1 for v in vols if v["size"] is None)
     out += ["## Whole cluster", "", md_table(*cluster_table(res)), "",
-            "Volumes in the estimate: %d. Without a file count, priced as small files: %d. Without a used size: %d." % (
+            "Volumes in the estimate: %d. Without a file count, priced as small files: %d. Without a provisioned size: %d. All times are based on provisioned capacity." % (
                 len(vols), nfiles, nused), ""]
     out += ["## By namespace", "", md_table(*ns_table(res)), "",
             "The window is the time the applications are stopped in a live-sync cutover. It is built from measured "
@@ -868,31 +1006,32 @@ def write_csv(path, head, rows):
 
 def csv_tables(res):
     """Machine-readable twins: seconds as numbers, basis in its own column."""
-    vh = ["namespace", "pvc", "class", "volume_mode", "used_bytes", "used_basis", "files", "files_basis", "kind",
+    vh = ["namespace", "pvc", "class", "volume_mode", "provisioned_bytes", "size_basis", "used_bytes_reported", "files", "files_basis", "kind",
           "kind_basis", "seconds_one_at_a_time", "basis_one_at_a_time", "seconds_expected", "basis_expected", "rate_used"]
     vr = []
     for v in res["volumes"]:
         vr.append([v["namespace"], v["pvc"], v["class"], v["mode"],
-                   "" if v["used"] is None else int(v["used"]), v["used_basis"],
+                   "" if v["size"] is None else int(v["size"]), v["size_basis"],
+                   "" if v["used"] is None else int(v["used"]),
                    "unknown" if v["files"] is None else int(v["files"]), v["files_basis"], v["kind"], v["kind_basis"],
                    "unknown" if v["t1"] is None else round(v["t1"], 1), v["t1_basis"],
                    "unknown" if v["texp"] is None else round(v["texp"], 1), v["texp_basis"], v["texp_text"]])
-    nh = ["namespace", "pvcs", "used_bytes", "cold_copy_expected_s", "cold_copy_serial_s", "cold_downtime_expected_s",
+    nh = ["namespace", "pvcs", "provisioned_bytes", "cold_copy_expected_s", "cold_copy_serial_s", "cold_downtime_expected_s",
           "livesync_first_copy_s", "window_1pct_s", "window_10pct_s", "window_1pct_basis", "window_10pct_basis"]
     nr = []
     for n in res["namespaces"]:
-        nr.append([n["namespace"], n["pvcs"], int(n["used"])] +
+        nr.append([n["namespace"], n["pvcs"], int(n["size"])] +
                   ["unknown" if n[k] is None else round(n[k], 1) for k in
                    ("cold_expected", "cold_serial", "cold_downtime_expected", "initial_livesync", "window1", "window10")] +
                   [n["window1_basis"], n["window10_basis"]])
     ch = ["scenario", "copies_at_once", "total_s", "basis", "critical_namespace", "critical_pvc", "critical_s",
-          "critical_used_bytes", "volumes_without_time", "how"]
+          "critical_provisioned_bytes", "volumes_without_time", "how"]
     cr = []
     for s in res["scenarios"]:
         c = s.get("critical") or {}
         cr.append([s["scenario"], "" if s["k"] is None else s["k"], "unknown" if s["total"] is None else round(s["total"], 1),
                    s["basis"], c.get("namespace", ""), c.get("pvc", ""), "" if not c else round(c["seconds"], 1),
-                   "" if not c else int(c["used"] or 0), s.get("unknown_volumes", ""), s["text"]])
+                   "" if not c else int(c["size"] or 0), s.get("unknown_volumes", ""), s["text"]])
     ph = ["source_class", "profile", "run", "repetitions", "mib_per_s", "files_per_s", "spread_percent", "high_dispersion"]
     pr = [[r["class"], r["profile"], r["what"], r["reps"], round(r["mib_s"], 2), round(r["files_s"], 1),
            "" if r["cv"] is None else round(r["cv"], 1), "yes" if r["cv"] is not None and r["cv"] > HIGH_DISPERSION_PCT else "no"]
@@ -931,7 +1070,7 @@ def write_xlsx(path, res):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--assessment", required=True, help="tp-pre-<context>-<date>.json")
-    ap.add_argument("--bench", required=True, help="tp-bench-<context>-<date>.json")
+    ap.add_argument("--bench", help="tp-bench-<context>-<date>.json (without it: reference rates, assumed)")
     ap.add_argument("--out", default="tp-estimate", help="prefix of the output files (default: tp-estimate)")
     ap.add_argument("-n", "--namespaces", default="", help="only these namespaces, comma separated")
     ap.add_argument("--margin-pct", type=int, default=DEFAULT_MARGIN_PCT,
@@ -939,15 +1078,33 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         assessment = load_json(args.assessment, "tp-pre-inventory/")
-        bench = load_json(args.bench, "tp-bench/2")
         opts = {"margin_pct": args.margin_pct, "namespaces": set(x for x in args.namespaces.split(",") if x)}
-        res = build(assessment, bench, opts)
+        if args.bench:
+            bench = load_json(args.bench, "tp-bench/2")
+            res = build(assessment, bench, opts)
+        else:
+            res = reference_build(assessment, opts)
     except InputError as exc:
         sys.stderr.write("tp-estimate: %s\n" % exc)
         return 2
     meta = {"generated": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "assessment": os.path.basename(args.assessment), "bench": os.path.basename(args.bench)}
+            "assessment": os.path.basename(args.assessment), "bench": os.path.basename(args.bench or "")}
     written = []
+    if not args.bench:
+        with open(args.out + ".md", "w", encoding="utf-8") as handle:
+            handle.write(render_reference_md(res, meta))
+        written.append(args.out + ".md")
+        for name, (head, rows) in reference_tables(res).items():
+            p = "%s-%s.csv" % (args.out, name)
+            write_csv(p, head, rows)
+            written.append(p)
+        print("No measurement given: every time below is assumed from reference rates.")
+        print()
+        print(md_table(*reference_tables(res)["cluster"]))
+        print()
+        for p in written:
+            print("wrote " + p)
+        return 0
     with open(args.out + ".md", "w", encoding="utf-8") as handle:
         handle.write(render_md(res, meta))
     written.append(args.out + ".md")

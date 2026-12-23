@@ -4,20 +4,19 @@
 #
 # WHAT IT IS FOR
 #
-# Everything needed to walk away from a customer's cluster and, without going
-# back, DESIGN THE DESTINATION and PROPOSE THE WHOLE MIGRATION:
+# An inventory of the storage of one cluster, to plan a move of its volumes to
+# NetApp Trident:
 #
-#   * which backends and StorageClasses would have to be built, and why
-#   * every namespace, every claim, what holds it, and how it would be cut
+#   * every namespace, every claim, what holds it, and how it would be stopped
 #   * the totals the destination has to be sized against
-#   * a CSV, so waves can be planned in a spreadsheet rather than a terminal
-#
-# It answers the second question too — is this cluster migratable at all —
-# but that is the easy half. The hard half is walking away with enough.
+#   * a CSV, so waves can be planned in a spreadsheet
 #
 # Changes nothing in the estate. Every command is `get`, `version`, `auth can-i`
 # or a REST GET against ONTAP, with exceptions that are each named where they
 # run and that are OFF unless asked for:
+#   --all-nodes     above 100 nodes a sample by node model is looked at, and
+#                   volume statistics are asked of 100 nodes at most. This
+#                   asks every node.
 #   --probe-pull    a throwaway pod `tp-pull-probe` (created, then deleted by name)
 #   --count-files   a bounded read-only `find` through `kubectl exec`
 # and one that is on: `kubectl exec` into pods that are already running to READ
@@ -39,9 +38,11 @@
 #
 # WHAT LEAVES THE CLUSTER
 #
-# A shape, never data. Secrets are not read. Environment variable values are
-# not collected, and a dump for a machine is a separate job. This one prints
-# tables a person reads.
+# A shape, never data. Secrets are not read, and
+# values of env, command and args are searched for claim names and never written
+# to the report; while the run lasts they sit in its temporary files, removed at
+# the end and on Ctrl-C.
+# A dump for a machine is a separate job. This one prints tables a person reads.
 #
 # TWO SECTIONS, BECAUSE ACCESS DIFFERS
 #
@@ -51,19 +52,18 @@
 #                 have them.
 #
 # USAGE
-#   ./tp-pre.sh                        every namespace holding a claim
-#   ./tp-pre.sh -n prod-a,prod-b       only these
-#   ./tp-pre.sh --no-internal          do not print our design at the end
-#   ./tp-pre.sh --count-files          also count files per claim (find, bounded by
+#   bash tp-pre.sh                        every namespace holding a claim
+#   bash tp-pre.sh -n prod-a,prod-b       only these
+#   bash tp-pre.sh --count-files          also count files per claim (find, bounded by
 #                                      TP_COUNT_TIMEOUT s / TP_COUNT_CAP files per
 #                                      claim and TP_COUNT_MAX_PVCS claims; execs a
 #                                      read-only find in the pod that mounts it)
-#   ./tp-pre.sh --probe-pull           also run a pod to test the image pull (CREATES a
+#   bash tp-pre.sh --probe-pull           also run a pod to test the image pull (CREATES a
 #                                      pod, then deletes it) - off by default
-#   ./tp-pre.sh --probe-pull --probe-image <registry>/<image>:<tag>
+#   bash tp-pre.sh --probe-pull --probe-image <registry>/<image>:<tag>
 #                                      the same test with an image your registry serves
 #                                      (or set TP_PROBE_IMAGE), default alpine:3.19
-#   ./tp-pre.sh --bench --dest-sc <class>
+#   bash tp-pre.sh --bench --dest-sc <class>
 #                                      also MEASURE copy speed and estimate the time of
 #                                      the migration. CREATES a namespace tp-bench and
 #                                      small volumes in the source classes and in
@@ -77,31 +77,81 @@
 #                                      first and asks; --yes skips the question;
 #                                      --bench-image IMG names the image with rsync;
 #                                      --bench-args "..." passes more options on
-#                                      (see ./tp-bench.sh --help)
-#   ./tp-pre.sh --read-timeout 600     seconds allowed to each batch read (default 300)
-#   ./tp-pre.sh --node-debug           oc only: when the node plugin has no shell,
+#                                      (see bash tp-bench.sh --help)
+#   bash tp-pre.sh --read-timeout 600     seconds allowed to each batch read (default 300)
+#   bash tp-pre.sh --node-debug           oc only: when the node plugin has no shell,
 #                                      read the node with a temporary `oc debug node`
 #                                      pod (oc deletes it on exit)
-#   ONTAP_MGMT_LIF=1.2.3.4 ONTAP_USER=admin ./tp-pre.sh
+#   ONTAP_MGMT_LIF=1.2.3.4 ONTAP_USER=admin bash tp-pre.sh
 #                                      asks for the password without echoing it; if
 #                                      ONTAP_PASS is already set it is used as is
 #
-# LEAVES ON THEIR DISK
-#   tp-pre-<context>-<date>.txt        the report, as printed
-#   tp-pre-<context>-<date>.csv        one row per claim, for planning
-#
-# AND NOTHING ELSE. The destination we would build is OURS, and it used to be
-# written beside those two as a third file labelled INTERNAL. A label on a
-# file left on somebody else's disk protects nothing: it is on their disk. So
-# it is PRINTED ON THE TERMINAL at the end of the run, between two markers,
-# and never written anywhere. Copy it out of the scrollback; the design work
-# happens on our side, and what the customer gets is the finished plan.
+# LEAVES ON THEIR DISK, in the directory it is run from
+#   tp-pre-<context>-<date>.txt           the report, as printed
+#   tp-pre-<context>-<date>.csv           one row per claim, for planning
+#   tp-pre-<context>-<date>.json          the inventory
+#   tp-pre-<context>-<date>.md            its summary, with the risks
+#   tp-pre-<context>-<date>-requests.log  every command sent to the cluster
+#   tp-pre-<context>-<date>.tgz           the files above, in one
+#   With --bench also tp-bench-* and tp-estimate-*.
 # ============================================================================
 set -uo pipefail
 
+tp_usage() {
+cat <<'TP_USAGE'
+USAGE
+  bash tp-pre.sh                        every namespace holding a claim
+  bash tp-pre.sh -n prod-a,prod-b       only these
+  bash tp-pre.sh --count-files          also count files per claim (find, bounded by
+                                     TP_COUNT_TIMEOUT s / TP_COUNT_CAP files per
+                                     claim and TP_COUNT_MAX_PVCS claims; execs a
+                                     read-only find in the pod that mounts it)
+  bash tp-pre.sh --probe-pull           also run a pod to test the image pull (CREATES a
+                                     pod, then deletes it) - off by default
+  bash tp-pre.sh --probe-pull --probe-image <registry>/<image>:<tag>
+                                     the same test with an image your registry serves
+                                     (or set TP_PROBE_IMAGE), default alpine:3.19
+  bash tp-pre.sh --bench --dest-sc <class>
+                                     also MEASURE copy speed and estimate the time of
+                                     the migration. CREATES a namespace tp-bench and
+                                     small volumes in the source classes and in
+                                     <class>, and deletes them at the end. Needs
+                                     tp-bench.sh and tp-estimate beside this file.
+                                     --source-sc a,b limits the source classes (default:
+                                     every class that holds a claim);
+                                     --bench-size small|medium|large|<GiB> sets how much
+                                     test data is written (default medium, about 60 GiB
+                                     per source class). It states the space and the time
+                                     first and asks; --yes skips the question;
+                                     --bench-image IMG names the image with rsync;
+                                     --bench-args "..." passes more options on
+                                     (see bash tp-bench.sh --help)
+  bash tp-pre.sh --print-clusterrole    print the read-only ClusterRole for this cluster, with the
+                                     types of its operators, and exit
+  bash tp-pre.sh --read-timeout 600     seconds allowed to each batch read (default 300)
+  bash tp-pre.sh --node-debug           oc only: when the node plugin has no shell,
+                                     read the node with a temporary debug pod
+                                     (oc deletes it on exit)
+  ONTAP_MGMT_LIF=1.2.3.4 ONTAP_USER=admin bash tp-pre.sh
+                                     asks for the password without echoing it; if
+                                     ONTAP_PASS is already set it is used as is
+
+PERMISSIONS
+  Read only (get, list), and get nodes/proxy for the used size of each claim.
+  Creating pods/exec is needed by --count-files, and by default to read Trident
+  and the kernel modules of the nodes. Without it those say unknown.
+
+FILES
+  tp-pre-<context>-<date>.txt .csv .json .md -requests.log .tgz
+  When it ends, send them to the person who asked you to run it.
+TP_USAGE
+}
+
 NS_FILTER=""
 TP_PRINT_INTERNAL=true
+TP_PRINT_ROLE=false
 TP_NODE_DEBUG=false
+TP_ALL_NODES=false
 TP_COUNT_FILES=false
 TP_PROBE_PULL=false
 TP_PROBE_IMAGE="${TP_PROBE_IMAGE:-alpine:3.19}"
@@ -116,13 +166,14 @@ TP_READ_TIMEOUT=300
 while [ $# -gt 0 ]; do
   case "$1" in
     -n|--namespaces) NS_FILTER="${2:-}"; shift 2 ;;
-    # For a shared screen. The design is ours either way; this is the switch
-    # for the one situation where the customer is watching the terminal.
     --no-internal) TP_PRINT_INTERNAL=false; shift ;;
+    --print-clusterrole) TP_PRINT_ROLE=true; shift ;;
     # OpenShift only. Sections H and I read the node plugin by exec; when its
     # container has no shell and no cat, the only way left to read a node is a
     # temporary privileged pod (`oc debug node/<n>`). Off unless asked for.
     --node-debug) TP_NODE_DEBUG=true; shift ;;
+    # Above 100 nodes a sample is looked at. This looks at every one.
+    --all-nodes) TP_ALL_NODES=true; shift ;;
     --count-files) TP_COUNT_FILES=true; shift ;;
     --probe-pull) TP_PROBE_PULL=true; shift ;;
     --probe-image) TP_PROBE_IMAGE="${2:-}"; shift 2 ;;
@@ -134,7 +185,7 @@ while [ $# -gt 0 ]; do
     --bench-size) TP_BENCH_SIZE="${2:-}"; shift 2 ;;
     --yes) TP_BENCH_YES=true; shift ;;
     --read-timeout) TP_READ_TIMEOUT="${2:-300}"; shift 2 ;;
-    -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) tp_usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -144,6 +195,97 @@ K=kubectl; command -v oc >/dev/null 2>&1 && K=oc
 command -v "$K" >/dev/null 2>&1 || { echo "no kubectl or oc in PATH" >&2; exit 1; }
 $K version >/dev/null 2>&1 || $K get --raw=/version >/dev/null 2>&1 || {
   echo "cannot reach the cluster API — check your kubeconfig" >&2; exit 1; }
+# ── THE READ-ONLY ROLE ─────────────────────────────────────────────────────
+# One place says what this script reads: --print-clusterrole prints it with the
+# custom resource types of the cluster, and the package builds its
+# clusterrole.yaml from the same text.
+TP_ROLE_PY=$(cat <<'TP_ROLE_PY'
+import re
+import sys
+
+ROLE_NAME = "trident-port-assessment"
+CORE_TYPES = ("pods", "persistentvolumeclaims", "persistentvolumes", "namespaces", "nodes", "services",
+              "events", "replicationcontrollers", "podtemplates")
+# Types named in the script without their group, or whose group has no domain.
+SHORT_TYPES = (("snapshot.storage.k8s.io", "volumesnapshots"), ("trident.netapp.io", "tridentorchestrators"),
+               ("trident.netapp.io", "tridentnodes"), ("trident.netapp.io", "tridentversions"),
+               ("apps", "deployments"), ("apps", "statefulsets"), ("apps", "daemonsets"), ("apps", "replicasets"),
+               ("batch", "jobs"), ("batch", "cronjobs"), ("autoscaling", "horizontalpodautoscalers"),
+               ("policy", "poddisruptionbudgets"), ("groupsnapshot.storage.k8s.io", "volumegroupsnapshotclasses"),
+               ("cdi.kubevirt.io", "datavolumes"), ("kubevirt.io", "virtualmachineinstances"),
+               ("apps.openshift.io", "deploymentconfigs"), ("logging.openshift.io", "clusterloggings"))
+# Operators the product knows whose entry states no API group.
+BARE_TYPES = {"postgresql": ("acid.zalan.do", "postgresqls"), "kafkanodepool": ("kafka.strimzi.io", "kafkanodepools"),
+              "mariadb": ("k8s.mariadb.com", "mariadbs"),
+              "mongodbcommunity": ("mongodbcommunity.mongodb.com", "mongodbcommunity"),
+              "crdbcluster": ("crdb.cockroachlabs.com", "crdbclusters")}
+# plural.group, as written where a type is asked for. A label or annotation key
+# is followed by "/" and is not one.
+NAMED_TYPE = re.compile(r"(?<![\w./-])([a-z][a-z0-9]*s)\.((?:[a-z0-9-]+\.)+(?:io|com|org|sh|net|dev|co))(?![\w/-]|\.\w)")
+NOT_A_GROUP = ("k8s.io", "openshift.io", "gcr.io")
+# Never granted.
+NEVER = ("secrets", "configmaps")
+
+
+def types_read(text, crds=()):
+    """{(group, resource)} the script reads, plus the custom types named in `crds`."""
+    found = set(("", name) for name in CORE_TYPES)
+    found.update(SHORT_TYPES)
+    for name, group in NAMED_TYPE.findall(text):
+        # A CSI driver name or a bare vendor domain reads like a type and is not.
+        if not group.startswith("csi.") and group not in NOT_A_GROUP:
+            found.add((group, name))
+    # The name is built here so that this line is not read as the table itself.
+    registry = re.search("^TP_REGISTRY" + '_CRDS="([^"]*)"', text, re.M)
+    for pair in registry.group(1).split(";") if registry else []:
+        resource = pair.partition("=")[2]
+        if "." in resource:
+            plural, group = resource.split(".", 1)
+            found.add((group, plural))
+        elif resource in BARE_TYPES:
+            found.add(BARE_TYPES[resource])
+    for name in crds:
+        plural, _dot, group = name.partition(".")
+        found.add((group, plural))
+    # "k8s.mariadb.com" is the group of a type, not the type "k8s" of "mariadb.com".
+    groups = set(group for group, _plural in found)
+    return set(x for x in found if x[1] not in NEVER and "%s.%s" % (x[1], x[0]) not in groups)
+
+
+def role_yaml(text, crds=()):
+    by_group = {}
+    for group, resource in types_read(text, crds):
+        by_group.setdefault(group, set()).add(resource)
+    out = ["# Read-only access for tp-pre.sh: get and list of the types it reads.",
+           "# No Secret and no ConfigMap. nodes/proxy gives the used size of each claim.",
+           "# --count-files and the reads inside running pods also need create on pods/exec,",
+           "# which this file does not grant (README, Permissions).",
+           "apiVersion: rbac.authorization.k8s.io/v1", "kind: ClusterRole", "metadata:",
+           "  name: %s" % ROLE_NAME, "rules:"]
+    for group in sorted(by_group):
+        out.append('- apiGroups: ["%s"]' % group)
+        out.append("  resources: [%s]" % ", ".join(sorted(by_group[group])))
+        out.append('  verbs: ["get", "list"]')
+    out += ['- apiGroups: [""]', "  resources: [nodes/proxy]", '  verbs: ["get"]']
+    return "\n".join(out) + "\n"
+
+
+if __name__ == "__main__":
+    with open(sys.argv[1]) as handle:
+        script = handle.read()
+    names = [line.strip().split("/", 1)[-1] for line in sys.stdin if line.strip()]
+    sys.stdout.write(role_yaml(script, names))
+TP_ROLE_PY
+)
+# BEGIN file-only
+if $TP_PRINT_ROLE; then
+  _crds=$($K get crd -o name) || { echo "the CustomResourceDefinitions of the cluster could not be listed" >&2; exit 1; }
+  _types=$($K api-resources --namespaced=true --verbs=list -o name) || { echo "the resource types of the cluster could not be listed" >&2; exit 1; }
+  printf '%s\n%s\n' "$_crds" "$_types" | python3 -I -c "$TP_ROLE_PY" "$0"
+  exit $?
+fi
+# END file-only
+
 HAVE_JQ=false; command -v jq >/dev/null 2>&1 && HAVE_JQ=true
 
 # tr -c replaces every character NOT in the set, and the trailing newline is
@@ -157,33 +299,25 @@ OUT="tp-pre-${CTX}-${STAMP}.txt"
 CSV="tp-pre-${CTX}-${STAMP}.csv"
 # fd 3 is the terminal, kept BEFORE stdout is teed into the report. Everything
 # written to it is seen by whoever is running this and lands in no file — that
-# is where our own destination design goes at the end.
+# is where the run prints its last section.
 exec 3>&1
-exec > >(tee "$OUT") 2>&1
+# tee outlives a cut: killed first, it would end the script with SIGPIPE
+# instead of the signal that was sent. It ends when the script closes the pipe.
+exec > >(trap '' INT TERM HUP; exec tee "$OUT") 2>&1
 
-# provisioned, free, used — all in bytes; used 0 means "we could not see it".
+# provisioned, free, used — all in bytes; used 0 means "it could not be seen".
 # A function rather than an inline if, so the three verdicts can be exercised
 # without an array: this is the sentence a proposal gets written from, and
 # getting it backwards is worse than not printing it.
 tp_fit_verdict() {
-  _prov=$1; _free=$2; _used=${3:-0}
+  _prov=$1; _free=$2
   if [ "$_free" -ge "$_prov" ]; then
     echo "   FITS even if every claim were thick-provisioned."
-  elif [ "$_used" -gt 0 ] && [ "$_free" -ge "$_used" ]; then
-    echo "   *** DOES NOT FIT ON PROVISIONED SIZE — fits on used ***"
-    echo "     The bytes that have to move fit in the space that is free."
-    echo "     The PROVISIONED total does not, so the destination volumes"
-    echo "     have to be thin as well, and an autogrow that reaches the"
-    echo "     provisioned total will fill the aggregate."
-  elif [ "$_used" -gt 0 ]; then
-    echo "   *** DOES NOT FIT ***"
-    echo "     Not even the used bytes fit in the free space. This is a"
-    echo "     sizing conversation before it is a migration conversation,"
-    echo "     and better had now than with the first wave already stopped."
   else
-    echo "   *** CANNOT SAY — provisioned does not fit and used is unknown ***"
-    echo "     Do not report this as a fit or as a failure. Get the used"
-    echo "     figure from whoever owns the source, then decide."
+    echo "   *** DOES NOT FIT ON PROVISIONED SIZE ***"
+    echo "     The sum of the claim capacities is larger than the free space."
+    echo "     Occupied bytes are not used here: they are measured after storage"
+    echo "     efficiency, and a copy may move more."
   fi
 }
 
@@ -219,13 +353,14 @@ tp_note_unread() {
 }
 tp_read() {
   _w=$1; _o=$2; shift 2
+  TP_WHY=""
   _e="${_o}.err"
   "$@" >"$_o" 2>"$_e"; _rc=$?
   if [ "$_rc" -eq 0 ]; then rm -f "$_e"; return 0; fi
   if grep -qiE "doesn't have a resource type|the server could not find the requested resource|no matches for kind|\(NotFound\)" "$_e" 2>/dev/null; then
-    rm -f "$_e"; : > "$_o"; return 2
+    rm -f "$_e"; : > "$_o"; TP_WHY="the API has no such resource"; return 2
   fi
-  _y=$(tp_why_of "$_e" "$_rc"); rm -f "$_e"; : > "$_o"
+  _y=$(tp_why_of "$_e" "$_rc"); rm -f "$_e"; : > "$_o"; TP_WHY=$_y
   tp_note_unread "$_w" "$_y"
   [ -n "${TP_RD_QUIET:-}" ] || printf '   unknown: %s could not be read (%s).\n' "$_w" "$_y"
   return 1
@@ -262,13 +397,1424 @@ tp_can_i() {
 }
 # END tp_read helpers
 
+# ── NOTHING OF WHAT WAS READ STAYS BEHIND ───────────────────────────────────
+# What is read is kept for the length of the run, with labels and annotations
+# the report does not carry. It all lives under one directory (TMPDIR points
+# there, so every mktemp and every child's temporary file is inside) and that
+# directory is removed on the way out, however the run ends: finished, Ctrl-C,
+# killed, or the terminal closed. A signal is handled once the command running
+# at that moment has ended, so nothing writes after the removal.
+if [ -n "$TP_RD_DIR" ]; then export TMPDIR="$TP_RD_DIR"; fi
+tp_cleanup() {
+  trap '' INT TERM HUP PIPE
+  if [ -n "${TP_RD_DIR:-}" ]; then
+    rm -rf "$TP_RD_DIR"
+  else
+    rm -rf /tmp/tp-*."${TP_RUN:-$$}" /tmp/tp-*."${TP_RUN:-$$}".* 2>/dev/null
+  fi
+}
+# A run that is cut also takes the files it had started to write, and only
+# those: what was already in the directory before it started is left alone.
+TP_BEFORE="|$(printf '%s|' tp-pre-* tp-bench-* tp-estimate-*)"
+tp_drop_outputs() {
+  local f
+  for f in tp-pre-* tp-bench-* tp-estimate-*; do
+    [ -f "$f" ] || continue
+    case "$f" in
+      "tp-pre-${CTX:-}-${STAMP:-}"[.-]*) rm -f "$f" ;;
+      *.sh) ;;
+      *) case "$TP_BEFORE" in *"|$f|"*) ;; *) rm -f "$f" ;; esac ;;
+    esac
+  done
+}
+# Ends the run (in the pasted form, its subshell) with the signal's status.
+tp_cut() { tp_cleanup; tp_drop_outputs; exit "$1"; }
+trap tp_cleanup EXIT
+trap 'tp_cut 130' INT
+trap 'tp_cut 143' TERM
+trap 'tp_cut 129' HUP
+trap 'tp_cut 141' PIPE
+
+# ── EACH TYPE IS READ FROM THE CLUSTER ONCE A RUN ───────────────────────────
+# From here on $K is a shim in front of the client: a list is read by pages,
+# trimmed as it arrives and kept in the scratch directory, split by namespace,
+# and every later `get` of it is answered from there. So the number of requests
+# does not grow with the number of namespaces. Without python3 (or with
+# TP_NO_CACHE=1) $K stays the client itself.
+TP_CLI=$K
+TP_NS_FILE=""
+if command -v python3 >/dev/null 2>&1 && [ -n "$TP_RD_DIR" ] && [ "${TP_NO_CACHE:-}" != "1" ]; then
+  mkdir -p "$TP_RD_DIR/cache"
+  cat > "$TP_RD_DIR/tp-kc" <<'TP_KC_PY'
+"""The one door to the cluster for tp-pre.sh: each type is read once a run.
+
+Called as the client itself. A list it knows is read by pages, trimmed as it
+arrives, kept on the jump host's scratch directory split by namespace, and every
+later `get` of it is answered from there. Anything else goes to the real client.
+Read only: it adds no verb of its own but `get`.
+"""
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+
+CLI = os.environ["TP_CLI"]
+BASE = os.environ["TP_CACHE_DIR"]
+TIMEOUT = int(os.environ.get("TP_READ_TIMEOUT") or 300)
+PAGE = int(os.environ.get("TP_PAGE_SIZE") or 500)
+
+# name the list is asked by, path of its pages, lives in namespaces, other names
+TYPES = (
+    ("pods", "/api/v1/pods", True, "pod po"),
+    ("persistentvolumeclaims", "/api/v1/persistentvolumeclaims", True, "persistentvolumeclaim pvc"),
+    ("persistentvolumes", "/api/v1/persistentvolumes", False, "persistentvolume pv"),
+    ("events", "/api/v1/events", True, "event"),
+    ("services", "/api/v1/services", True, "service svc"),
+    ("namespaces", "/api/v1/namespaces", False, "namespace ns"),
+    ("nodes", "/api/v1/nodes", False, "node"),
+    ("replicationcontrollers", "/api/v1/replicationcontrollers", True, "replicationcontroller rc"),
+    ("deployments.apps", "/apis/apps/v1/deployments", True, "deployments deployment deploy"),
+    ("statefulsets.apps", "/apis/apps/v1/statefulsets", True, "statefulsets statefulset sts"),
+    ("daemonsets.apps", "/apis/apps/v1/daemonsets", True, "daemonsets daemonset ds"),
+    ("replicasets.apps", "/apis/apps/v1/replicasets", True, "replicasets replicaset rs"),
+    ("jobs.batch", "/apis/batch/v1/jobs", True, "jobs job"),
+    ("cronjobs.batch", "/apis/batch/v1/cronjobs", True, "cronjobs cronjob"),
+    ("storageclasses.storage.k8s.io", "/apis/storage.k8s.io/v1/storageclasses", False, "storageclasses storageclass sc"),
+    ("csidrivers.storage.k8s.io", "/apis/storage.k8s.io/v1/csidrivers", False, "csidrivers csidriver"),
+    ("volumeattachments.storage.k8s.io", "/apis/storage.k8s.io/v1/volumeattachments", False, "volumeattachments volumeattachment"),
+    ("ingresses.networking.k8s.io", "/apis/networking.k8s.io/v1/ingresses", True, "ingresses ingress"),
+    ("horizontalpodautoscalers.autoscaling", "/apis/autoscaling/v2/horizontalpodautoscalers", True, "horizontalpodautoscalers hpa"),
+    ("poddisruptionbudgets.policy", "/apis/policy/v1/poddisruptionbudgets", True, "poddisruptionbudgets pdb"),
+    ("tridentbackendconfigs.trident.netapp.io", None, True, "tridentbackendconfigs tbc"),
+    ("tridentbackends.trident.netapp.io", None, True, "tridentbackends tbe"),
+    ("tridentvolumes.trident.netapp.io", None, True, "tridentvolumes"),
+    ("virtualmachines.kubevirt.io", None, True, "virtualmachines virtualmachine vm"),
+    ("virtualmachineinstances.kubevirt.io", None, True, "virtualmachineinstances vmi"),
+    ("volumesnapshotclasses.snapshot.storage.k8s.io", None, False, "volumesnapshotclasses volumesnapshotclass"),
+)
+NAMES, PATHS, SPACED = {}, {}, {}
+for _n, _p, _s, _a in TYPES:
+    for _w in [_n] + _a.split():
+        NAMES[_w] = _n
+    PATHS[_n], SPACED[_n] = _p, _s
+
+CRD_JSONPATH = ('jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.spec.group}{"\\t"}{.spec.names.kind}{"\\t"}'
+                '{.spec.versions[*].name}{"\\t"}{.metadata.labels.app\\.kubernetes\\.io/version}{"\\t"}{.spec.scope}{"\\n"}{end}')
+
+
+def safe(key):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", key)[:180]
+
+
+def path_of(*parts):
+    return os.path.join(BASE, *parts)
+
+
+def write(path, text):
+    with io.open(path + ".tmp", "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.rename(path + ".tmp", path)
+
+
+def read(path):
+    with io.open(path, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def record(args):
+    """Every command that reaches the cluster, in the order it was sent."""
+    try:
+        with io.open(path_of("requests.log"), "a", encoding="utf-8") as fh:
+            fh.write(" ".join(args).replace("\n", " ") + "\n")
+    except (IOError, OSError):
+        pass
+
+
+def client(args, timeout=TIMEOUT):
+    record(args)
+    try:
+        p = subprocess.run([CLI] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout\n"
+    return p.returncode, p.stdout, p.stderr
+
+
+def out(text, err="", rc=0):
+    # Bytes, so a jump host with LANG=C prints any name.
+    sys.stdout.buffer.write(text.encode("utf-8", "replace"))
+    sys.stderr.buffer.write(err.encode("utf-8", "replace"))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    raise SystemExit(rc)
+
+
+def passthrough(args):
+    record(args)
+    sys.stdout.flush()
+    os.execvp(CLI, [CLI] + args)
+
+
+def kept(args):
+    """The same command is sent to the cluster once: its answer is kept."""
+    key = path_of("once", safe(" ".join(args)) + ".%d" % (hash_of(" ".join(args))))
+    if not os.path.exists(key):
+        write(key, json.dumps(list(client(args))))
+    return json.loads(read(key))
+
+
+def once(args):
+    rc, text, err = kept(args)
+    out(text, err, rc)
+
+
+def hash_of(text):
+    value = 0
+    for c in text:
+        value = (value * 131 + ord(c)) % 1000000007
+    return value
+
+
+def crd_map():
+    """{any name of a custom resource: (get name, path of its pages or None, namespaced)}"""
+    found = {}
+    rc, text, _err = kept(["get", "customresourcedefinitions.apiextensions.k8s.io", "-o", CRD_JSONPATH])
+    for line in text.splitlines() if rc == 0 else []:
+        f = line.split("\t")
+        if len(f) < 4 or "." not in f[0]:
+            continue
+        name, group, kind, versions = f[0], f[1], f[2], f[3].split()
+        plural = name.split(".", 1)[0]
+        spaced = len(f) < 6 or f[5] != "Cluster"
+        path = "/apis/%s/%s/%s" % (group, versions[0], plural) if versions else None
+        entry = (name, path, spaced)
+        for word in (name, "%s.%s" % (kind, group), "%s.%s" % (kind.lower(), group)):
+            found[word] = entry
+    return found
+
+
+def resolve(word):
+    """(get name, path or None, namespaced) of a resource word."""
+    if word in NAMES:
+        name = NAMES[word]
+        if PATHS[name] is None:
+            entry = crd_map().get(name)
+            return (name, entry[1] if entry else None, SPACED[name])
+        return (name, PATHS[name], SPACED[name])
+    if "." in word:
+        entry = crd_map().get(word)
+        if entry:
+            return entry
+    return (word, None, True)
+
+
+# ── what is dropped on arrival: nothing here is read by anything below ───────
+HEAVY = ("env", "envFrom", "livenessProbe", "readinessProbe", "startupProbe", "lifecycle")
+LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration"
+
+
+CLAIM_NAMES = None
+CLAIM_NAMESPACES = set()
+
+
+def claim_names():
+    """The names of the claims, or None when the cluster-wide list is not readable."""
+    global CLAIM_NAMES
+    if CLAIM_NAMES is None:
+        lists, status, _spaced = ensure("persistentvolumeclaims")
+        if status["rc"]:
+            return None
+        claims = [o.get("metadata") or {} for o in items_of(document(lists))]
+        CLAIM_NAMES = set(m.get("name") for m in claims)
+        CLAIM_NAMESPACES.update(m.get("namespace") for m in claims)
+    return CLAIM_NAMES
+
+
+def names_by_value(text):
+    """The names a value says by itself: not a text with spaces, and not a part of
+    a path, save `pvc://name/...` and `namespace/name`."""
+    if re.search(r"\s", text):
+        return set()
+    said = []
+    for chunk in re.split(r"[^A-Za-z0-9._:/-]+", text):
+        uri, pair = re.match(r"pvc://([A-Za-z0-9._-]+)(?:/|$)", chunk), chunk.split("/")
+        if uri:
+            said.append(uri.group(1))
+        elif "/" not in chunk:
+            said += re.split(r"[^A-Za-z0-9._-]+", chunk)
+        elif len(pair) == 2 and pair[0] in CLAIM_NAMESPACES:
+            said += pair
+    return set(x.strip(".") for x in said)
+
+
+def names_in_env(container):
+    """An environment value never reaches the disk. What is kept of it is which
+    claim names it writes, and whether it says them by itself."""
+    env = [(i, e["value"]) for i, e in enumerate(container.get("env") or [])
+           if isinstance(e, dict) and isinstance(e.get("value"), str)]
+    if not env:
+        return
+    wanted = claim_names()
+    if wanted is None:
+        container["envSkipped"] = True
+        return
+    found = []
+    for i, value in env:
+        text = value.strip()
+        for part in set(x.strip(".") for x in re.split(r"[^A-Za-z0-9._-]+", text)):
+            if part in wanted:
+                found.append({"at": i, "name": part, "whole": part in names_by_value(text)})
+    if found:
+        container["envNames"] = found
+
+
+def trim_spec(spec):
+    if isinstance(spec, dict):
+        for field in ("containers", "initContainers", "ephemeralContainers"):
+            for c in spec.get(field) or []:
+                if isinstance(c, dict):
+                    names_in_env(c)
+                    for k in HEAVY:
+                        c.pop(k, None)
+
+
+def trim(o, kind):
+    meta = o.get("metadata")
+    if isinstance(meta, dict):
+        if meta.get("managedFields"):
+            meta["managedFields"] = [{"manager": m.get("manager")} for m in meta["managedFields"] if isinstance(m, dict)]
+        if isinstance(meta.get("annotations"), dict):
+            meta["annotations"].pop(LAST_APPLIED, None)
+    spec = o.get("spec")
+    if kind == "Pod":
+        trim_spec(spec)
+        st = o.get("status")
+        if isinstance(st, dict):
+            kept = {k: st[k] for k in ("phase", "startTime", "podIP") if k in st}
+            if st.get("conditions"):
+                kept["conditions"] = [{"type": c.get("type"), "status": c.get("status")} for c in st["conditions"]]
+            o["status"] = kept
+    elif isinstance(spec, dict):
+        trim_spec((spec.get("template") or {}).get("spec") if isinstance(spec.get("template"), dict) else None)
+        job = (spec.get("jobTemplate") or {}).get("spec") if isinstance(spec.get("jobTemplate"), dict) else None
+        trim_spec(((job or {}).get("template") or {}).get("spec"))
+    return o
+
+
+class Lists(object):
+    """The cached list of one type: one file of everything, one per namespace."""
+
+    def __init__(self, key):
+        self.dir = path_of("lists", safe(key))
+        os.makedirs(os.path.join(self.dir, "ns"), exist_ok=True)
+        self.status = os.path.join(self.dir, "status")
+        self.started = set()
+
+    def append(self, path, rows):
+        new = path not in self.started
+        self.started.add(path)
+        with io.open(path, "w" if new else "a", encoding="utf-8") as fh:
+            fh.write('{"apiVersion": "v1", "kind": "List", "items": [\n' if new else ",\n")
+            fh.write(",\n".join(rows))
+
+    def add(self, items, kind, api):
+        rows, by_ns = [], {}
+        for o in items:
+            o.setdefault("kind", kind)
+            o.setdefault("apiVersion", api)
+            text = json.dumps(trim(o, o.get("kind")))
+            rows.append(text)
+            ns = (o.get("metadata") or {}).get("namespace")
+            if ns:
+                by_ns.setdefault(ns, []).append(text)
+        if rows:
+            self.append(os.path.join(self.dir, "all.json"), rows)
+        for ns, part in by_ns.items():
+            self.append(os.path.join(self.dir, "ns", safe(ns) + ".json"), part)
+
+    def close(self, rc, err, how):
+        if not self.started:
+            write(os.path.join(self.dir, "all.json"), '{"apiVersion": "v1", "kind": "List", "items": []}\n')
+        for path in self.started:
+            with io.open(path, "a", encoding="utf-8") as fh:
+                fh.write("\n]}\n")
+        write(self.status, json.dumps({"rc": rc, "err": err, "how": how}))
+        if not rc:
+            write(os.path.join(self.dir, "ok"), "")
+
+
+KINDS = {"pods": "Pod", "deployments.apps": "Deployment", "statefulsets.apps": "StatefulSet",
+         "daemonsets.apps": "DaemonSet", "replicasets.apps": "ReplicaSet", "jobs.batch": "Job",
+         "cronjobs.batch": "CronJob", "persistentvolumeclaims": "PersistentVolumeClaim",
+         "persistentvolumes": "PersistentVolume", "namespaces": "Namespace", "nodes": "Node"}
+
+
+def pages(lists, path, query, kind):
+    """True read by pages, False the first page was not served, or an error."""
+    cont, first = "", True
+    while True:
+        url = "%s?limit=%d%s" % (path, PAGE, query)
+        if cont:
+            url += "&continue=" + cont
+        rc, text, err = client(["get", "--raw", url])
+        data = None
+        if rc == 0:
+            try:
+                data = json.loads(text)
+                items = data["items"]
+            except (ValueError, KeyError, TypeError):
+                data = None
+        if data is None:
+            if first:
+                return False
+            lists.close(rc or 1, err or "unparseable page\n", "raw")
+            return "error"
+        api = data.get("apiVersion") or "v1"
+        item_kind = (data.get("kind") or "")[:-4] if str(data.get("kind") or "").endswith("List") else kind
+        lists.add(items, item_kind or kind, api)
+        first = False
+        cont = (data.get("metadata") or {}).get("continue") or ""
+        if not cont:
+            return True
+
+
+def ensure(word, query=""):
+    """(Lists, status, namespaced) of a type, reading it the first time."""
+    name, path, spaced = resolve(word)
+    lists = Lists(name + query)
+    if not os.path.exists(lists.status):
+        got = pages(lists, path, query, KINDS.get(name, "")) if path else False
+        if got is True:
+            lists.close(0, "", "raw")
+        elif got is False:
+            lists.started = set()
+            args = ["get", name] + (["-A"] if spaced else []) + ["-o", "json"]
+            # Kept: the same question asked again is answered from here.
+            rc, text, err = kept(args)
+            items = []
+            if rc == 0:
+                try:
+                    data = json.loads(text)
+                    items = data["items"] if isinstance(data.get("items"), list) else [data]
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    rc, err = 1, "unparseable list\n"
+            text = None
+            lists.add(items, KINDS.get(name, ""), "v1")
+            lists.close(rc, err, "get")
+    return lists, json.loads(read(lists.status)), spaced
+
+
+def document(lists, ns=None):
+    path = os.path.join(lists.dir, "all.json") if ns is None else os.path.join(lists.dir, "ns", safe(ns) + ".json")
+    if not os.path.exists(path):
+        return '{"apiVersion": "v1", "kind": "List", "items": []}\n'
+    return read(path)
+
+
+def rows_of(text):
+    return [line.rstrip(",") for line in text.splitlines()[1:-1] if line.strip()]
+
+
+def items_of(text):
+    return json.loads(text)["items"]
+
+
+# ── the two table forms the script asks for ────────────────────────────────
+def walk(obj, path):
+    found = [obj]
+    for part, index in re.findall(r"\.((?:\\.|[^.\[])+)(\[\*\]|\[\d+\])?", path):
+        part = part.replace("\\", "")
+        nxt = []
+        for o in found:
+            v = o.get(part) if isinstance(o, dict) else None
+            if v is None:
+                continue
+            if index == "[*]":
+                nxt.extend(v if isinstance(v, list) else [])
+            elif index:
+                i = int(index[1:-1])
+                if isinstance(v, list) and len(v) > i:
+                    nxt.append(v[i])
+            else:
+                nxt.append(v)
+        found = nxt
+    return found
+
+
+def cell(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (list, dict)):
+        return json.dumps(v)
+    return str(v)
+
+
+def table(items, spec, headers, spaced_all):
+    if spec is None:
+        cols = [("NAMESPACE", ".metadata.namespace")] if spaced_all else []
+        cols += [("NAME", ".metadata.name"), ("STATUS", ".status.phase")]
+    else:
+        cols = [tuple(c.split(":", 1)) for c in spec.split(",")]
+    rows = [[h for h, _p in cols]] if headers else []
+    for o in items:
+        rows.append([",".join(cell(v) for v in walk(o, p)) or "<none>" for _h, p in cols])
+    if not rows:
+        return ""
+    widths = [max(len(r[i]) for r in rows) for i in range(len(cols))]
+    return "".join("   ".join(c.ljust(widths[i]) for i, c in enumerate(r)).rstrip() + "\n" for r in rows)
+
+
+def jsonpath_of(output):
+    """The tokens of a `{range .items[*]}...{end}` expression, or None when it
+    is anything this cannot evaluate exactly."""
+    m = re.match(r"^jsonpath=\{range \.items\[\*\]\}(.*)\{end\}$", output, re.S)
+    if not m or "?(" in output or "{range" in m.group(1):
+        return None
+    tokens, rest = [], m.group(1)
+    while rest:
+        t = re.match(r'\{"((?:[^"\\]|\\.)*)"\}|\{(\.[^{}]+)\}', rest)
+        if not t:
+            return None
+        if t.group(2):
+            tokens.append(("path", t.group(2)))
+        else:
+            tokens.append(("text", t.group(1).replace("\\n", "\n").replace("\\t", "\t")))
+        rest = rest[t.end():]
+    return tokens
+
+
+def lines_of(items, tokens):
+    return "".join("".join(v if k == "text" else " ".join(cell(x) for x in walk(o, v)) for k, v in tokens) for o in items)
+
+
+def parse(args):
+    """(words, name, namespace, everywhere, output, no_headers, selector) or None."""
+    words, name, ns, everywhere, output, bare, selector = None, None, None, False, "", False, None
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a in ("-n", "--namespace") and i + 1 < len(args):
+            ns, i = args[i + 1], i + 2
+        elif a == "-o" and i + 1 < len(args):
+            output, i = args[i + 1], i + 2
+        elif a == "-l" and i + 1 < len(args):
+            selector, i = args[i + 1], i + 2
+        elif a in ("-A", "--all-namespaces"):
+            everywhere, i = True, i + 1
+        elif a in ("--no-headers", "--no-header"):
+            bare, i = True, i + 1
+        elif a.startswith("-"):
+            return None
+        elif words is None:
+            words, i = a.split(","), i + 1
+        elif name is None:
+            name, i = a, i + 1
+        else:
+            return None
+    return (words, name, ns, everywhere, output, bare, selector) if words else None
+
+
+def raw(args, url):
+    m = re.match(r"^/api/v1/nodes/[^/]+/proxy/stats/summary$", url)
+    if m:
+        once(args)
+    base, _, query = url.partition("?")
+    extra = "".join("&" + q for q in query.split("&") if q and not q.startswith("limit="))
+    if "continue=" in extra or "limit=" not in query:
+        once(args)
+    word = next((n for n, p in PATHS.items() if p == base), None) or \
+        next((e[0] for e in crd_map().values() if e[1] == base), None)
+    if not word:
+        passthrough(args)
+    lists, status, _spaced = ensure(word, extra)
+    if status["how"] != "raw" or status["rc"]:
+        # As the client said it when the pages were not served.
+        out("", status["err"] if status["rc"] else
+            "Error from server (NotFound): the server could not find the requested resource\n", 1)
+    out(document(lists))
+
+
+def get(args):
+    if args[1:2] == ["--raw"] and len(args) == 3:
+        raw(args, args[2])
+    parsed = parse(args)
+    if not parsed:
+        passthrough(args)
+    words, name, ns, everywhere, output, bare, selector = parsed
+    if words[0] in ("secrets", "configmaps"):
+        passthrough(args)
+    if words[0] in ("customresourcedefinitions.apiextensions.k8s.io", "crd", "crds",
+                    "clusterserviceversions.operators.coreos.com"):
+        once(args)
+    custom = output.startswith("custom-columns=")
+    tokens = jsonpath_of(output) if name is None else None
+    field = re.match(r"^jsonpath=\{(\.[^{}]+)\}$", output) if name is not None else None
+    if output not in ("", "json", "name") and not custom and tokens is None and field is None:
+        once(args)
+    if name is not None:
+        if len(words) != 1 or words[0] in ("namespace", "ns", "namespaces") \
+                or output not in ("", "json", "name") and not custom and field is None \
+                or output == "" and words[0] in ("pod", "pods"):
+            passthrough(args)
+        lists, status, spaced = ensure(words[0])
+        if status["rc"]:
+            passthrough(args)
+        hit = [o for o in items_of(document(lists, ns if spaced else None)) if (o.get("metadata") or {}).get("name") == name]
+        if not hit:
+            out("", 'Error from server (NotFound): %s "%s" not found\n' % (words[0], name), 1)
+        if field is not None:
+            out(" ".join(cell(v) for v in walk(hit[0], field.group(1))))
+        if output == "json":
+            out(json.dumps(hit[0], indent=4) + "\n")
+        if custom:
+            out(table(hit, output.split("=", 1)[1], not bare, False))
+        out("%s/%s\n" % (words[0], name) if output == "name" else table(hit, None, not bare, False))
+    if output == "name" or output == "" and not bare:
+        once(args)
+    rows = []
+    for word in words:
+        lists, status, spaced = ensure(word)
+        if status["rc"]:
+            # No such type: the same answer for every namespace, not asked again.
+            if output == "json" and ("resource type" in status["err"] or "no matches for kind" in status["err"]
+                                     or "could not find the requested resource" in status["err"]):
+                out("", status["err"], status["rc"])
+            # Refused for the whole cluster: a namespace may still be readable,
+            # so the question goes as it was asked, and only once.
+            once(args)
+        rows += rows_of(document(lists, ns if spaced and ns and not everywhere else None))
+    text = '{"apiVersion": "v1", "kind": "List", "items": [\n%s\n]}\n' % ",\n".join(rows)
+    if output == "json" and not selector:
+        out(text)
+    items = (json.loads(r) for r in rows)
+    if selector:
+        want = dict(p.split("=", 1) for p in selector.split(",") if "=" in p)
+        items = [o for o in items if all(((o.get("metadata") or {}).get("labels") or {}).get(k) == v
+                                         for k, v in want.items())]
+    if output == "json":
+        out(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}) + "\n")
+    if tokens is not None:
+        out(lines_of(items, tokens))
+    if not rows:
+        out("", "No resources found\n")
+    out(table(items, output.split("=", 1)[1] if custom else None, not bare, everywhere))
+
+
+def main():
+    args = sys.argv[1:]
+    for sub in ("once", "lists"):
+        os.makedirs(path_of(sub), exist_ok=True)
+    if args[:1] == ["get"]:
+        get(args)
+    if args[:2] == ["auth", "can-i"] or args[:1] == ["version"] or args[:1] == ["api-resources"]:
+        once(args)
+    passthrough(args)
+
+
+if __name__ == "__main__":
+    main()
+TP_KC_PY
+  cat > "$TP_RD_DIR/tp-ns" <<'TP_NS_PY'
+"""Sections C and D of tp-pre.sh over what was already read, in one process.
+
+The same lines and the same CSV rows the shell loops produce, without a jq and
+a client per namespace. It loads the read shim as a module, so a list is read
+once whoever asks. The shell loops remain for a host where the shim is off.
+"""
+import concurrent.futures
+import importlib.machinery
+import importlib.util
+import json
+import locale
+import os
+import re
+import subprocess
+import sys
+
+# The file has no .py suffix, so the loader is named.
+_loader = importlib.machinery.SourceFileLoader("tp_kc", os.environ["TP_KC_FILE"])
+kc = importlib.util.module_from_spec(importlib.util.spec_from_loader("tp_kc", _loader))
+_loader.exec_module(kc)
+
+try:
+    locale.setlocale(locale.LC_COLLATE, "")
+except locale.Error:
+    pass
+UNREAD_LOG = os.environ.get("TP_UNREAD_LOG", os.devnull)
+ABSENT = re.compile(r"doesn't have a resource type|the server could not find the requested resource|"
+                    r"no matches for kind|\(NotFound\)", re.I)
+CORE = ("ReplicaSet", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Node")
+OUR_KIND = os.environ.get("TP_OUR_OWN_KIND", "")
+OUR_GROUP = os.environ.get("TP_OUR_OWN_GROUP", "")
+CONVENTIONS = [(w.split("|") + [""])[:4] for w in os.environ.get("TP_OWNERSHIP_CONVENTIONS", "").split()]
+
+
+def say(text=""):
+    sys.stdout.buffer.write((text + "\n").encode("utf-8", "replace"))
+
+
+def usort(lines):
+    """`sort -u`, in the collation of this host."""
+    return sorted(set(lines), key=lambda x: (locale.strxfrm(x), x))
+
+
+def why_of(err, rc):
+    lines = [x for x in err.splitlines() if x.strip()]
+    why = lines[-1] if lines else ""
+    if len(why) > 160:
+        why = re.sub(r"\s\S*$", "", why[:160]) + " …"
+    return why or "exit status %s" % rc
+
+
+def failed(what, err, rc, quiet=False):
+    """What tp_read does with a read that failed. -> "absent" or the reason."""
+    if ABSENT.search(err):
+        return "absent"
+    why = why_of(err, rc)
+    with open(UNREAD_LOG, "a") as fh:
+        fh.write("%s\t%s\n" % (what, why))
+    if not quiet:
+        say("   unknown: %s could not be read (%s)." % (what, why))
+    return why
+
+
+NO_TYPE = re.compile(r"resource type|could not find the requested resource|no matches for kind")
+
+
+def read_ns(words, ns):
+    """(items or None, stderr, rc) of the lists of one namespace."""
+    items = []
+    for word in words.split(","):
+        lists, status, spaced = kc.ensure(word)
+        if status["rc"] and NO_TYPE.search(status["err"]):
+            return None, status["err"], status["rc"]
+        if status["rc"]:
+            rc, text, err = kc.kept(["get", words, "-n", ns, "-o", "json"])
+            if rc:
+                return None, err, rc
+            try:
+                return json.loads(text)["items"], "", 0
+            except (ValueError, KeyError, TypeError):
+                return None, "unparseable list", 1
+        items += [json.loads(r) for r in kc.rows_of(kc.document(lists, ns if spaced else None))]
+    return items, "", 0
+
+
+_BY_NAME = {}
+
+
+def read_one(word, name, ns):
+    """(object or None, stderr, rc) of one named resource."""
+    lists, status, spaced = kc.ensure(word)
+    if status["rc"] and NO_TYPE.search(status["err"]):
+        return None, status["err"], status["rc"]
+    if status["rc"]:
+        rc, text, err = kc.kept(["get", word, name, "-n", ns, "-o", "json"])
+        if rc:
+            return None, err, rc
+        try:
+            return json.loads(text), "", 0
+        except ValueError:
+            return None, "unparseable object", 1
+    key = (lists.dir, ns if spaced else None)
+    if key not in _BY_NAME:
+        _BY_NAME[key] = {(o.get("metadata") or {}).get("name"): o
+                         for o in (json.loads(r) for r in kc.rows_of(kc.document(lists, key[1])))}
+    hit = _BY_NAME[key].get(name)
+    if hit is None:
+        return None, 'Error from server (NotFound): %s "%s" not found' % (word, name), 1
+    return hit, "", 0
+
+
+def meta(o):
+    return o.get("metadata") or {}
+
+
+def alt(value, other):
+    """jq's `//`."""
+    return other if value is None or value is False else value
+
+
+def pod_spec(o):
+    return ((o.get("spec") or {}).get("template") or {}).get("spec") or {}
+
+
+def claim_volumes(spec):
+    return [v for v in spec.get("volumes") or [] if alt(v.get("persistentVolumeClaim"), None) is not None]
+
+
+def holds_claim(w):
+    return bool((w.get("spec") or {}).get("volumeClaimTemplates")) or bool(claim_volumes(pod_spec(w)))
+
+
+def operator_refs(o):
+    return [r for r in meta(o).get("ownerReferences") or [] if r.get("kind") not in CORE]
+
+
+def group_of(api):
+    return api.split("/")[0] if "/" in (api or "") else ""
+
+
+def owners(ns, workloads, want, pods_reader):
+    """(set of "kind\\tname\\thow", first reason it could not be worked out)."""
+    out, whys = set(), []
+    for w in workloads:
+        if holds_claim(w) == want:
+            for r in operator_refs(w):
+                ours = r.get("kind") == OUR_KIND and (r.get("apiVersion") or "").split("/")[0] == OUR_GROUP
+                out.add("%s\t%s\t%s" % (r.get("kind"), r.get("name"), "ours" if ours else "owns it"))
+    if want:
+        pods, err, rc = pods_reader()
+        if pods is None:
+            why = failed("the pods of namespace %s" % ns, err, rc, quiet=True)
+            if why != "absent":
+                whys.append("the pod list could not be read (%s)" % why)
+        refs = usort("%s\t%s\t%s" % (r.get("apiVersion"), r.get("kind"), r.get("name"))
+                     for p in pods or [] if claim_volumes(p.get("spec") or {}) for r in operator_refs(p))
+        for ref in refs:
+            api, kind, name = ref.split("\t")
+            for _hop in range(4):
+                obj, err, rc = read_one("%s.%s" % (kind, group_of(api)), name, ns)
+                if obj is None:
+                    why = failed("the custom resource %s/%s of namespace %s" % (kind, name, ns), err, rc, quiet=True)
+                    if why != "absent":
+                        whys.append("the owner of %s/%s could not be followed (%s)" % (kind, name, why))
+                    break
+                up = operator_refs(obj)
+                if not up:
+                    break
+                api, kind, name = up[0].get("apiVersion") or "", up[0].get("kind"), up[0].get("name")
+            how = "ours" if kind == OUR_KIND and api.split("/")[0] == OUR_GROUP else "owns it"
+            out.add("%s\t%s\t%s" % (kind, name, how))
+    for kind, res, namelabel, req in CONVENTIONS:
+        if not kind:
+            continue
+        need = [x.split("=", 1) for x in req.split(",") if x]
+        names = []
+        for w in workloads:
+            lab = meta(w).get("labels") or {}
+            if holds_claim(w) == want and not operator_refs(w) and all(lab.get(n[0]) == n[1] for n in need):
+                if lab.get(namelabel):
+                    names.append(lab[namelabel])
+        for name in usort(names):
+            obj, err, rc = read_one(res, name, ns)
+            if obj is not None:
+                out.add("%s\t%s\tmanages it by label; no ownerReference" % (kind, name))
+            else:
+                why = failed("the custom resource %s/%s of namespace %s" % (res, name, ns), err, rc, quiet=True)
+                if why != "absent":
+                    whys.append("the custom resource %s/%s could not be confirmed (%s)" % (res, name, why))
+    return out, (whys[0] if whys else "")
+
+
+# ── section C ──────────────────────────────────────────────────────────────
+LABEL_KEEP = ("app", "app.kubernetes.io/name", "app.kubernetes.io/instance", "app.kubernetes.io/component",
+              "app.kubernetes.io/part-of", "app.kubernetes.io/managed-by", "app.kubernetes.io/version",
+              "helm.sh/chart", "trident-port.io/role", "trident-port.io/root-claim")
+ANNO_VALUE = ("backup.velero.io/backup-volumes", "volume.kubernetes.io/storage-provisioner",
+              "volume.beta.kubernetes.io/storage-provisioner", "volume.kubernetes.io/selected-node",
+              "pv.kubernetes.io/bind-completed", "pv.kubernetes.io/bound-by-controller", "meta.helm.sh/release-name",
+              "meta.helm.sh/release-namespace", "argocd.argoproj.io/tracking-id", "cdi.kubevirt.io/storage.contentType",
+              "trident.netapp.io/reclaimPolicy", "trident.netapp.io/snapshotPolicy", "trident.netapp.io/unixPermissions",
+              "trident.netapp.io/exportPolicy", "trident.netapp.io/cloneFromPVC")
+CLAIM_COLUMNS = ("NAME:.metadata.name,SC:.spec.storageClassName,MODE:.spec.volumeMode,ACCESS:.spec.accessModes,"
+                 "SIZE:.status.capacity.storage,PHASE:.status.phase")
+
+
+def text_of(v):
+    return v if isinstance(v, str) else json.dumps(v, separators=(",", ":"))
+
+
+def holder_of(claim, workloads, pods):
+    for w in workloads:
+        if w.get("kind") == "StatefulSet":
+            for t in (w.get("spec") or {}).get("volumeClaimTemplates") or []:
+                if re.search("^%s-%s-[0-9]+$" % (meta(t).get("name"), meta(w).get("name")), claim):
+                    return "StatefulSet/%s" % meta(w).get("name"), "StatefulSet", "true", "PV-SWAP"
+    for w in workloads:
+        if not (w.get("spec") or {}).get("volumeClaimTemplates"):
+            for v in pod_spec(w).get("volumes") or []:
+                if (v.get("persistentVolumeClaim") or {}).get("claimName") == claim:
+                    return ("%s/%s" % (w.get("kind"), meta(w).get("name")), w.get("kind"), "false",
+                            "scale-to-zero (every node)" if w.get("kind") == "DaemonSet" else "scale-to-zero")
+    for p in pods:
+        for v in (p.get("spec") or {}).get("volumes") or []:
+            if (v.get("persistentVolumeClaim") or {}).get("claimName") == claim:
+                refs = meta(p).get("ownerReferences") or []
+                if not refs:
+                    return "Pod/%s" % meta(p).get("name"), "Pod", "false", "delete (bare pod, no controller)"
+                return "%s/%s" % (refs[0].get("kind"), refs[0].get("name")), refs[0].get("kind"), "false", "-"
+    return "-", "-", "false", "-"
+
+
+def csv_row(ns, c, workloads, pods, sc_tbc, sc_fs, sc_why):
+    m, spec = meta(c), c.get("spec") or {}
+    name = m.get("name")
+    holder, kind, template, cutover = holder_of(name, workloads, pods)
+    mounted = "|".join(meta(p).get("name") for p in pods for v in (p.get("spec") or {}).get("volumes") or []
+                       if (v.get("persistentVolumeClaim") or {}).get("claimName") == name)
+    scn = alt(spec.get("storageClassName"), "")
+    labels = "|".join("%s=%s" % (k, text_of(v)) if k in LABEL_KEEP else "%s=<omitted>" % k
+                      for k, v in (m.get("labels") or {}).items())
+    annos = "|".join("%s=%s" % (k, re.sub(r"[\r\n]+", " ", text_of(v))) if k in ANNO_VALUE else "%s=<omitted>" % k
+                     for k, v in (m.get("annotations") or {}).items()
+                     if k != "kubectl.kubernetes.io/last-applied-configuration")
+    size = alt(((c.get("status") or {}).get("capacity") or {}).get("storage"),
+               alt(((spec.get("resources") or {}).get("requests") or {}).get("storage"), "-"))
+    other = sc_why or "-"
+    row = [ns, name, alt(spec.get("storageClassName"), "-"), alt(spec.get("volumeMode"), "Filesystem"),
+           "|".join(spec.get("accessModes") or []), size, holder, kind, template, cutover, mounted or "-",
+           alt(spec.get("volumeName"), "-"), alt(sc_tbc.get(scn), other), alt(sc_fs.get(scn), other),
+           labels or "-", annos or "-"] + ["unknown"] * 27
+    return ",".join('"%s"' % text_of(v).replace('"', '""') for v in row)
+
+
+def section_c(namespaces, csv_path):
+    sc_tbc = json.loads(os.environ.get("TP_SC_TBC_MAP") or "{}")
+    sc_fs = json.loads(os.environ.get("TP_SC_FSTYPE_MAP") or "{}")
+    sc_why = os.environ.get("TP_SC_WHY", "")
+    csv = open(csv_path, "ab")
+    for ns in namespaces:
+        say()
+        say("── %s %s" % (ns, "─" * 57))
+        claims, err, rc = read_ns("pvc", ns)
+        claims_why = None
+        if claims is None:
+            claims_why = failed("the claims of namespace %s" % ns, err, rc)
+        else:
+            for line in kc.table(claims, CLAIM_COLUMNS, False, False).splitlines():
+                say("   " + line)
+        say("   workloads:")
+        workloads, err_workloads, rc_workloads = read_ns("deploy,sts,ds", ns)
+        unread_workloads = workloads is None
+        if unread_workloads:
+            failed("the workloads of namespace %s" % ns, err_workloads, rc_workloads)
+        workloads = workloads or []
+        for w in workloads:
+            spec, st = w.get("spec") or {}, w.get("status") or {}
+            replicas, ready = alt(spec.get("replicas"), 1), alt(st.get("readyReplicas"), 0)
+            vct = spec.get("volumeClaimTemplates") or []
+            say("     %s/%s  replicas=%s%s  owner=%s%s" % (
+                w.get("kind"), meta(w).get("name"), replicas,
+                "  (%s actually ready)" % ready if ready != replicas else "",
+                ",".join(r.get("kind") for r in meta(w).get("ownerReferences") or []),
+                "  vct=%s  -> PV-SWAP cutover" % ",".join(meta(t).get("name") for t in vct) if vct else ""))
+        pods_read = read_ns("pods", ns)
+        found, why = owners(ns, workloads, True, lambda: pods_read)
+        if unread_workloads:
+            why = "the workload list could not be read (%s)" % why_of(err_workloads, rc_workloads)
+        theirs = usort(x for x in found if x.split("\t")[2] != "ours") if not unread_workloads else []
+        if why:
+            say("   unknown: whether an operator owns anything here, because %s." % why)
+        if theirs:
+            say("     *** OPERATOR-OWNED: the stop goes through its custom resource ***")
+            for x in theirs:
+                k, n, how = x.split("\t")
+                say("       %s/%s   %s" % (k, n, how))
+        pods, err, rc = pods_read
+        if pods is None:
+            failed("the pods of namespace %s" % ns, err, rc)
+        pods = pods or []
+        say("   what mounts what:")
+        for p in pods:
+            for v in claim_volumes(p.get("spec") or {}):
+                say("     %s -> %s" % (meta(p).get("name"), v["persistentVolumeClaim"].get("claimName")))
+        jobs, err, rc = read_ns("cronjob,job", ns)
+        if jobs is None:
+            failed("the CronJobs and Jobs of namespace %s" % ns, err, rc)
+        scheduled = []
+        for w in jobs or []:
+            spec = w.get("spec") or {}
+            jt = (((spec.get("jobTemplate") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}
+            for v in (jt.get("volumes") or []) + (pod_spec(w).get("volumes") or []):
+                if alt(v.get("persistentVolumeClaim"), None) is None:
+                    continue
+                scheduled.append("     %s  <- %s/%s%s%s" % (
+                    v["persistentVolumeClaim"].get("claimName"), w.get("kind"), meta(w).get("name"),
+                    "  schedule: %s" % spec["schedule"] if spec.get("schedule") else "",
+                    "  (SUSPENDED)" if spec.get("suspend") is True else ""))
+        if scheduled:
+            say("   *** HOLDS A CLAIM AND IS NOT ALWAYS RUNNING ***")
+            for x in usort(scheduled):
+                say(x)
+            say("     Suspend these before the window. A CronJob that fires during")
+            say("     the copy takes the claim from under it, and nothing above")
+            say("     reports it because between firings there is no pod.")
+        bare = ["     %s  held by pod/%s" % (v["persistentVolumeClaim"].get("claimName"), meta(p).get("name"))
+                for p in pods if not meta(p).get("ownerReferences") for v in claim_volumes(p.get("spec") or {})]
+        if bare:
+            say("   *** BARE PODS — no controller owns these ***")
+            for x in usort(bare):
+                say(x)
+            say("     Stopping one is a delete, and nothing brings it back.")
+        subpaths = []
+        for p in pods:
+            spec = p.get("spec") or {}
+            mine = [(v.get("name"), v["persistentVolumeClaim"].get("claimName")) for v in claim_volumes(spec)]
+            for c in spec.get("containers") or []:
+                for vm in c.get("volumeMounts") or []:
+                    if alt(vm.get("subPath"), None):
+                        subpaths += ["     %s is mounted at subPath %s" % (claim, vm["subPath"])
+                                     for name, claim in mine if name == vm.get("name")]
+        if subpaths:
+            say("   mounted with a subPath:")
+            for x in usort(subpaths):
+                say(x)
+        detail, err, rc = read_ns("pvc", ns)
+        if detail is None:
+            failed("the claim detail of namespace %s, so no CSV row was written for it" % ns, err, rc)
+        for c in detail or []:
+            csv.write((csv_row(ns, c, workloads, pods, sc_tbc, sc_fs, sc_why) + "\n").encode("utf-8", "replace"))
+        if claims is None:
+            failed("the claims of namespace %s (leftover check)" % ns, err or "unreadable", rc or 1)
+        else:
+            left = sum(1 for c in claims if "-tp-dest" in (meta(c).get("name") or ""))
+            if left:
+                say("   *** %d leftover -tp-dest claim(s) from an unfinished run ***" % left)
+    csv.close()
+
+
+# ── section D: who owns what, namespace by namespace ───────────────────────
+def section_d(namespaces, out_dir):
+    found, unclaimed, unread = [], [], []
+    for ns in namespaces:
+        workloads, err, rc = read_ns("deploy,sts,ds", ns)
+        if workloads is None:
+            why = failed("the workloads of namespace %s" % ns, err, rc, quiet=True)
+            if why == "absent":
+                with open(UNREAD_LOG) as fh:
+                    last = (fh.read().splitlines() or ["\tno answer"])[-1]
+                why = last.split("\t", 1)[-1] or "no answer"
+            unread.append("   %s: the workload list could not be read (%s)" % (ns, why))
+            continue
+        mine, why = owners(ns, workloads, True, lambda: read_ns("pods", ns))
+        if why:
+            unread.append("   %s: %s" % (ns, why))
+        found += ["%s\t%s" % (ns, x) for x in usort(mine)]
+        other, _why = owners(ns, workloads, False, lambda: read_ns("pods", ns))
+        unclaimed += ["%s\t%s\t%s" % (ns, x.split("\t")[0], x.split("\t")[1])
+                      for x in usort(other) if x.split("\t")[2] != "ours"]
+    for name, lines in (("found", found), ("unclaimed", unclaimed), ("unread", unread)):
+        with open(os.path.join(out_dir, "tp-owners-" + name), "wb") as fh:
+            fh.write("".join(x + "\n" for x in lines).encode("utf-8", "replace"))
+
+
+# ── section A: the memory each node has left ───────────────────────────────
+UNITS = {"": 1, "m": 0.001, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "P": 1e15, "E": 1e18, "Ki": 1024, "Mi": 1048576,
+         "Gi": 1073741824, "Ti": 1099511627776, "Pi": 1125899906842624, "Ei": 1152921504606846976}
+
+
+def qty(v):
+    if v is None:
+        return None
+    m = re.match(r"^([0-9.]+(?:[eE][+-]?[0-9]+)?)([A-Za-z]*)$", text_of(v))
+    if not m or m.group(2) not in UNITS:
+        return None
+    try:
+        return float(m.group(1)) * UNITS[m.group(2)]
+    except ValueError:
+        return None
+
+
+def requests_of(spec):
+    def mem(c):
+        return alt(qty(((c.get("resources") or {}).get("requests") or {}).get("memory")), 0)
+    return max(sum(mem(c) for c in spec.get("containers") or []),
+               max([mem(c) for c in spec.get("initContainers") or []] or [0]))
+
+
+def node_memory(nodes_file, pods_file, metrics_file, pods_ok, threshold, copier):
+    req, use = {}, {}
+    with open(pods_file, "rb") as fh:
+        first = fh.readline()
+        if first.rstrip().endswith(b"["):
+            pods = (json.loads(line.rstrip().rstrip(b",").decode("utf-8")) for line in fh
+                    if line.strip() not in (b"]}", b""))
+        else:
+            pods = json.loads((first + fh.read()).decode("utf-8")).get("items") or []
+        for p in pods:
+            node = (p.get("spec") or {}).get("nodeName")
+            if node and (p.get("status") or {}).get("phase") not in ("Succeeded", "Failed"):
+                req[node] = req.get(node, 0) + requests_of(p.get("spec") or {})
+    with open(metrics_file, "rb") as fh:
+        for m in json.loads(fh.read().decode("utf-8")).get("items") or []:
+            use[meta(m).get("name")] = qty((m.get("usage") or {}).get("memory"))
+    with open(nodes_file, "rb") as fh:
+        nodes = json.loads(fh.read().decode("utf-8"))["items"]
+
+    def mib(v):
+        return None if v is None else int(v // 1048576)
+
+    def fit(free):
+        if free is None:
+            return "unknown"
+        return "0" if free < threshold else str(int((free - threshold) // copier) + 1)
+
+    for n in nodes:
+        name = meta(n).get("name")
+        alloc = mib(qty(((n.get("status") or {}).get("allocatable") or {}).get("memory")))
+        r = mib(req.get(name, 0)) if pods_ok else None
+        fr = alloc - r if alloc is not None and r is not None else None
+        fm = alloc - mib(use[name]) if alloc is not None and use.get(name) is not None else None
+        say("   %-22s allocatable %s, requested %s, free by requests %s, free now %s | XCP copiers: %s by requests, "
+            "%s by free memory" % (name, "unknown" if alloc is None else "%d MiB" % alloc,
+                                   "unknown" if r is None else "%d MiB" % r, "unknown" if fr is None else "%d MiB" % fr,
+                                   "not available" if fm is None else "%d MiB" % fm, fit(fr),
+                                   "not available" if fm is None else fit(fm)))
+
+
+# ── nodes: which ones to ask, and one exec for each ────────────────────────
+SAMPLE_ABOVE, PER_MODEL, PARALLEL = 100, 3, 8
+POOL_LABELS = ("node.kubernetes.io/instance-type", "beta.kubernetes.io/instance-type", "eks.amazonaws.com/nodegroup",
+               "cloud.google.com/gke-nodepool", "agentpool", "kubernetes.azure.com/agentpool",
+               "machine.openshift.io/cluster-api-machineset", "karpenter.sh/nodepool", "pool")
+
+
+def model_of(node):
+    info = (node.get("status") or {}).get("nodeInfo") or {}
+    lab = meta(node).get("labels") or {}
+    return tuple([info.get(k) for k in ("kubeletVersion", "kernelVersion", "osImage", "architecture")]
+                 + [lab.get(k) for k in POOL_LABELS]
+                 + sorted(k for k in lab if k.startswith("node-role.kubernetes.io/")))
+
+
+def pick(nodes_file, every):
+    """Of the "pod\\tnode\\tphase" lines on stdin, the ones to look at. The
+    first line says how many of how many."""
+    lines = [x for x in sys.stdin.read().splitlines() if x.strip()]
+    running = [x for x in lines if x.split("\t")[-1] == "Running"]
+    chosen, models = running, {}
+    if len(running) > SAMPLE_ABOVE and not every:
+        try:
+            with open(nodes_file, "rb") as fh:
+                models = {meta(n).get("name"): model_of(n) for n in json.loads(fh.read().decode("utf-8"))["items"]}
+        except (IOError, OSError, ValueError, KeyError):
+            models = {}
+        seen, chosen = {}, []
+        for line in sorted(running, key=lambda x: x.split("\t")[1]):
+            model = models.get(line.split("\t")[1])
+            if seen.get(model, 0) < PER_MODEL:
+                seen[model] = seen.get(model, 0) + 1
+                chosen.append(line)
+        say("%d\t%d\t%d" % (len(chosen), len(running), len(seen)))
+    else:
+        say("%d\t%d\t0" % (len(chosen), len(running)))
+    for line in chosen:
+        say(line)
+
+
+PROBE_SHELL = """for m in dm_raid dm_mirror; do
+  loaded=no; [ -d "/sys/module/$m" ] && loaded=yes
+  present=unknown
+  if command -v chroot >/dev/null 2>&1; then
+    hyphenated=$(printf "%s" "$m" | tr "_" "-")
+    said=$(chroot /host modinfo "$hyphenated" 2>&1) && present=yes || case "$said" in *[Mm]odule*"not found"*) present=no ;; esac
+  fi
+  printf "%s loaded=%s present=%s\\n" "$m" "$loaded" "$present"
+done
+nvme_dir=no; [ -d /etc/nvme ] && nvme_dir=yes
+real=no; [ -f /etc/nvme/hostnqn ] && real=yes
+hostprefixed=no; [ -f /host/etc/nvme/hostnqn ] && hostprefixed=yes
+printf "nvme_dir=%s real=%s hostprefixed=%s\\n" "$nvme_dir" "$real" "$hostprefixed"
+"""
+PROBE_FILES = ["/proc/modules", "/etc/nvme/hostnqn", "/host/etc/nvme/hostnqn"]
+
+
+def run_exec(args, timeout):
+    kc.record(args)
+    try:
+        p = subprocess.run([kc.CLI] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout after %d s\n" % timeout
+    return p.returncode, p.stdout, p.stderr
+
+
+def put(path, text):
+    with open(path, "wb") as fh:
+        fh.write(text.encode("utf-8", "replace"))
+
+
+def probe_one(out_dir, ns, pod, container, has_shell, timeout, node_debug):
+    """One exec for what sections H and I ask of a node. -> the pod has a shell."""
+    base = os.path.join(out_dir, pod)
+    head = ["exec", "-n", ns, pod, "-c", container, "--"]
+    if has_shell:
+        rc, out, err = run_exec(head + ["sh", "-c", PROBE_SHELL], timeout)
+        if not (rc and re.search("executable file.*not found", err, re.I)):
+            lines = [x for x in out.splitlines() if x]
+            put(base + ".h", "".join(x + "\n" for x in lines if not x.startswith("nvme_dir=")))
+            put(base + ".i", "".join(x + "\n" for x in lines if x.startswith("nvme_dir=")))
+            if rc:
+                put(base + ".why", why_of(err, rc) + "\n")
+            return True
+    rc, out, err = run_exec(head + ["cat"] + PROBE_FILES, timeout)
+    # One line per file that failed. "/host/etc/..." must not count as "/etc/...".
+    said = dict((f, x) for f in PROBE_FILES for x in err.splitlines()
+                if re.search(r"(?<![\w.-])" + re.escape(f) + r"(?![\w.-])", x))
+    missing = [f for f, x in said.items() if "no such file" in x.lower()]
+    broken = [f for f, x in said.items() if "no such file" not in x.lower()]
+    if rc == 124 or (rc and not out and not missing and not broken):
+        put(base + ".h", "")
+        put(base + ".i", "")
+        put(base + ".why", why_of(err, rc) + "\n")
+        return False
+    modules = [x.split()[0] for x in out.splitlines() if len(x.split()) > 2]
+    if modules and "/proc/modules" not in missing + broken:
+        put(base + ".h", "".join("%s loaded=%s present=unknown\n" % (m, "yes" if m in modules else "no")
+                                 for m in ("dm_raid", "dm_mirror")))
+    elif not node_debug:
+        put(base + ".h", "nosh=unreadable\n")
+    real, prefixed = PROBE_FILES[1], PROBE_FILES[2]
+    if real in broken or prefixed in broken or (real in missing and prefixed in missing):
+        put(base + ".i", "nosh=unreadable\n")
+    else:
+        put(base + ".i", "nvme_dir=yes real=%s hostprefixed=%s\n" % (
+            "no" if real in missing else "yes", "no" if prefixed in missing else "yes"))
+    return False
+
+
+def probe(out_dir, ns, container, node_debug):
+    pods = [x.split("\t")[0] for x in sys.stdin.read().splitlines() if x.strip()]
+    if not pods:
+        return
+    os.makedirs(out_dir, exist_ok=True)
+    timeout = int(os.environ.get("TP_NODE_EXEC_TIMEOUT") or 30)
+    # The first node says whether the plugin image has a shell: the others are
+    # not asked for one it lacks.
+    has_shell = probe_one(out_dir, ns, pods[0], container, True, timeout, node_debug)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=PARALLEL) as pool:
+        list(pool.map(lambda pod: probe_one(out_dir, ns, pod, container, has_shell, timeout, node_debug), pods[1:]))
+
+
+def stats_nodes(pods_file, cap):
+    """The nodes that mount claims, those with most first, up to ``cap``. The
+    first line says how many of how many."""
+    count = {}
+    with open(pods_file, "rb") as fh:
+        first = fh.readline()
+        if first.rstrip().endswith(b"["):
+            pods = (json.loads(line.rstrip().rstrip(b",").decode("utf-8")) for line in fh
+                    if line.strip() not in (b"]}", b""))
+        else:
+            pods = json.loads((first + fh.read()).decode("utf-8")).get("items") or []
+        for p in pods:
+            node = (p.get("spec") or {}).get("nodeName")
+            if node and (p.get("status") or {}).get("phase") not in ("Succeeded", "Failed") \
+                    and claim_volumes(p.get("spec") or {}):
+                count[node] = count.get(node, 0) + 1
+    ordered = sorted(count, key=lambda n: (-count[n], n))
+    asked = ordered[:cap] if cap else ordered
+    say("%d %d" % (len(asked), len(ordered)))
+    for node in asked:
+        say(node)
+
+
+def main():
+    what, args = sys.argv[1], sys.argv[2:]
+    for sub in ("once", "lists"):
+        os.makedirs(kc.path_of(sub), exist_ok=True)
+    if what == "nodes":
+        node_memory(args[0], args[1], args[2], args[3] == "1", int(args[4]), int(args[5]))
+        return
+    if what == "pick":
+        pick(args[0], args[1] == "true")
+        return
+    if what == "probe":
+        probe(args[0], args[1], args[2], args[3] == "true")
+        return
+    if what == "stats-nodes":
+        stats_nodes(args[0], int(args[1]))
+        return
+    namespaces = [x for x in sys.stdin.read().split() if x]
+    if what == "claims":
+        section_c(namespaces, args[0])
+    else:
+        section_d(namespaces, args[0])
+
+
+main()
+TP_NS_PY
+  TP_NS_FILE="$TP_RD_DIR/tp-ns"
+  export TP_CLI TP_CACHE_DIR="$TP_RD_DIR/cache" TP_KC_FILE="$TP_RD_DIR/tp-kc" TP_READ_TIMEOUT
+  # The questions asked once per namespace are answered without starting
+  # python when the type is already read.
+  tp_dir_of() {
+    case "$1" in
+      pods|pod) echo pods ;;
+      pvc|persistentvolumeclaims) echo persistentvolumeclaims ;;
+      deploy|deployments) echo deployments.apps ;;
+      sts|statefulsets) echo statefulsets.apps ;;
+      ds|daemonsets) echo daemonsets.apps ;;
+      cronjob|cronjobs) echo cronjobs.batch ;;
+      job|jobs) echo jobs.batch ;;
+      *) return 1 ;;
+    esac
+  }
+  tp_k() {
+    if [ $# -eq 6 ] && [ "$1" = get ] && [ "$3" = -n ] && [ "$5" = -o ] && [ "$6" = json ]; then
+      _kf=""; _kok=true; _oifs=$IFS; IFS=,
+      for _kw in $2; do
+        IFS=$_oifs
+        _kd=$(tp_dir_of "$_kw") && [ -f "$TP_CACHE_DIR/lists/$_kd/ok" ] || { _kok=false; break; }
+        [ -f "$TP_CACHE_DIR/lists/$_kd/ns/$4.json" ] && _kf="$_kf $TP_CACHE_DIR/lists/$_kd/ns/$4.json"
+      done
+      IFS=$_oifs
+      if $_kok; then
+        printf '{"apiVersion": "v1", "kind": "List", "items": [\n'
+        # shellcheck disable=SC2086
+        [ -z "$_kf" ] || awk 'FNR == 1 || $0 == "]}" { next } { sub(/,$/, ""); if (n++) printf ",\n"; printf "%s", $0 }' $_kf
+        printf '\n]}\n'
+        return 0
+      fi
+    fi
+    python3 -I "$TP_KC_FILE" "$@"
+  }
+  K=tp_k
+fi
+
+# ── THE ARRAY'S MANAGEMENT ADDRESS NEVER LEAVES ─────────────────────────────
+# One last pass over every file, after they are all written: each management
+# address becomes array-1, array-2 ... wherever it appears, error messages and
+# event text included. The addresses come from the backend objects, the
+# environment and the files themselves.
+TP_ALIAS_PY='
+import io, json, os, re, sys
+n = int(sys.argv[1])
+sources, files = sys.argv[2:2 + n], [f for f in sys.argv[2 + n:] if os.path.isfile(f)]
+found = set()
+def add(value):
+    v = str(value or "").strip().strip("\"\x27,")
+    v = re.sub(r"^[a-z]+://", "", v).split("/")[0].split("@")[-1]
+    if v.startswith("["):
+        v = v[1:].split("]")[0]
+    elif v.count(":") == 1:
+        v = v.split(":")[0]
+    if len(v) > 3 and re.match(r"^[A-Za-z0-9._:-]+$", v) and not v.startswith(("<", "array-")) and v.lower() not in ("unknown", "none", "null"):
+        found.add(v)
+def walk(node):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in ("managementLIF", "management_lif") and isinstance(v, str):
+                add(v)
+            else:
+                walk(v)
+    elif isinstance(node, list):
+        for v in node:
+            walk(v)
+for v in (os.environ.get("ONTAP_MGMT_LIF"), os.environ.get("ONTAP_API_BASE")):
+    add(v)
+for path in sources:
+    try:
+        walk(json.load(open(path)))
+    except (IOError, OSError, ValueError):
+        pass
+texts = {}
+for path in files:
+    with io.open(path, "r", encoding="utf-8", errors="surrogateescape") as fh:
+        texts[path] = fh.read()
+    for pattern in (r"\bmgmt=(\S+)", r"\"(?:managementLIF|management_lif)\": *\"([^\"]+)\"",
+                    r"https?://([^/\s\"\x27]+)/(?:api/(?:storage|svm|cluster|network|protocols|snapmirror)|servlets/)"):
+        for hit in re.findall(pattern, texts[path]):
+            add(hit)
+ordered = sorted(found)
+alias = dict((v, "array-%d" % (i + 1)) for i, v in enumerate(ordered))
+for path, text in texts.items():
+    for v in sorted(ordered, key=len, reverse=True):
+        # An address is also part of names (ontapnas_<address>, the default name
+        # of a backend): only another digit makes it a different address.
+        if re.match(r"^[0-9]+(?:\.[0-9]+){3}$", v):
+            before, after = r"(?<![0-9])(?<![0-9]\.)", r"(?![0-9])(?!\.[0-9])"
+        else:
+            before, after = r"(?<![A-Za-z0-9-])(?<![A-Za-z0-9]\.)", r"(?![A-Za-z0-9-])(?!\.[A-Za-z0-9])"
+        text = re.sub(before + re.escape(v) + after, alias[v], text, flags=re.I)
+    with io.open(path, "w", encoding="utf-8", errors="surrogateescape") as fh:
+        fh.write(text)
+'
+tp_alias_array() {
+  command -v python3 >/dev/null 2>&1 || return 0
+  _ad="${TP_RD:-/tmp}/tp-alias.$TP_RUN"; mkdir -p "$_ad" 2>/dev/null || return 0
+  $K get tridentbackendconfigs.trident.netapp.io -A -o json >"$_ad/1" 2>/dev/null
+  $K get tbc -n trident -o json >"$_ad/2" 2>/dev/null
+  $K get tridentbackends -n trident -o json >"$_ad/3" 2>/dev/null
+  _af=""
+  for f in "$@"; do case "$f" in *.xlsx|*.tgz) ;; *) [ -f "$f" ] && _af="$_af $f" ;; esac; done
+  # shellcheck disable=SC2086
+  python3 -c "$TP_ALIAS_PY" 3 "$_ad/1" "$_ad/2" "$_ad/3" $_af \
+    || TP_ALIAS_FAILED=1
+  rm -rf "$_ad"
+}
+
+# ── NEVER THE RAW ANSWER ────────────────────────────────────────────────────
+# tp_only <what>: reads JSON on stdin and prints only the fields named here for
+# <what>. A backend configuration or an Application carries credentials, so an
+# answer is never copied to the report: not when jq is missing, not when the
+# answer is not the JSON expected.
+TP_ONLY_PY='
+import json, sys
+what = sys.argv[1]
+def d(x): return x if isinstance(x, dict) else {}
+def t(x, alt="-"): return x if isinstance(x, (str, int, float)) and not isinstance(x, bool) and x != "" else alt
+try:
+    doc = json.load(sys.stdin)
+    if not isinstance(doc, dict):
+        raise ValueError
+    items = doc.get("items") if what in ("tridentctl", "argo") else doc.get("records")
+    if what == "tridentctl":
+        for b in items:
+            c = d(b.get("config"))
+            print("   %s\t%s\tsvm=%s\tmgmt=%s\tdata=%s\tprefix=%s" % (t(b.get("name")),
+                  t(c.get("storageDriverName"), t(b.get("storageDriverName"))), t(c.get("svm")),
+                  t(c.get("managementLIF")), t(c.get("dataLIF")), t(c.get("storagePrefix"))))
+    elif what == "argo":
+        for a in items:
+            m, s = d(a.get("metadata")), d(a.get("spec"))
+            p = d(s.get("syncPolicy"))
+            auto = p.get("automated")
+            print("   %s/%s  dest=%s  sync=%s" % (t(m.get("namespace")), t(m.get("name")),
+                  t(d(s.get("destination")).get("namespace")),
+                  "manual" if auto is None else "automated prune=%s selfHeal=%s" % (
+                      str(d(auto).get("prune") is True).lower(), str(d(auto).get("selfHeal") is True).lower())))
+    elif what == "cluster":
+        print("   %s   %s" % (t(doc.get("name"), "?"), t(d(doc.get("version")).get("full"), "?")))
+    elif what == "aggregates":
+        for r in items:
+            b = d(d(r.get("space")).get("block_storage"))
+            print("   %s  free=%d GiB  of %d GiB" % (t(r.get("name")), int(t(b.get("available"), 0)) // 1073741824,
+                  int(t(b.get("size"), 0)) // 1073741824))
+    elif what == "svms":
+        for r in items:
+            print("   %s  %s  nfs=%s  iscsi=%s" % (t(r.get("name")), t(r.get("state")),
+                  str(bool(d(r.get("nfs")).get("enabled"))).lower(), str(bool(d(r.get("iscsi")).get("enabled"))).lower()))
+    elif what == "license":
+        print("present" if t(doc.get("num_records"), 0) else "ABSENT")
+    elif what == "peers":
+        if not items:
+            print("   none — SnapMirror needs a peer relationship first")
+        for r in items:
+            print("   %s -> %s  %s" % (t(d(r.get("svm")).get("name")), t(d(d(r.get("peer")).get("svm")).get("name")), t(r.get("state"))))
+except Exception:
+    print("   unknown: the answer could not be parsed, and it is not shown.")
+    sys.exit(1)
+'
+tp_only() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c "$TP_ONLY_PY" "$1"
+  else
+    cat >/dev/null
+    echo "   unknown: python3 is needed to show these fields, and the raw answer is never shown."
+  fi
+}
+
 # ── WHO OWNS A WORKLOAD ─────────────────────────────────────────────────────
 #
 # THE SAME QUESTION THE ENGINE ASKS, ASKED THE SAME WAY.
 #
 # This used to walk `ownerReferences` over `deploy,sts` and stop there, which
-# is HALF of the product's method and the weaker half. Measured on a
-# lab cluster on 19-aug-2026: `demo-presentation/postgresql/shop-db` existed, with its
+# is HALF of the product's method and the weaker half. Seen: a
+# `postgresql` resource existed, with its
 # claim, and the report said the namespace had no operator — because Zalando's
 # postgres-operator sets no ownerReference at all (`enable_owner_references`
 # is off by default, and the StatefulSet it manages reads `SIN OWNER`).
@@ -288,7 +1834,7 @@ tp_can_i() {
 #      EXIST before the claim is made.
 #
 # Step 2's confirmation is the whole reason this is not "match a CR with the
-# same name". In the same test lab a bare `StatefulSet/db` carries no owner and
+# same name". A bare `StatefulSet/db` can carry no owner and
 # no CR, and matching on name alone would turn every hand-made StatefulSet
 # into an operated one the moment something in the namespace shares its name.
 # A label convention is evidence about somebody else's cluster; it is checked
@@ -297,11 +1843,11 @@ tp_can_i() {
 # DaemonSets are read too. One holds a claim in a test namespace, and a
 # `get deploy,sts` never saw it.
 
-#   Kinds we have a tested stop recipe for. Generated from the product's
+#   Kinds with a tested stop recipe. Generated from the product's
 #   operator catalogue; a test fails if the two drift. Embedded rather than
 #   imported because this script is one file copied to a jumphost with
 #   nothing installed.
-#   "RedisFailover" REMOVED, 20-sep-2026: spotahome/redis-operator
+#   "RedisFailover" REMOVED: spotahome/redis-operator
 #   confirmed archived upstream, no
 #   successor named -- gone from the catalogue, so it is gone here
 #   too, per this list's own generation rule above.
@@ -328,15 +1874,15 @@ TP_CMO_RULE="kinds=Prometheus,Alertmanager,ThanosRuler;group=monitoring.coreos.c
 #   the product's own system-namespace list; a test fails if the two drift.
 TP_PLATFORM_NAMESPACES="kube-system|kube-public|kube-node-lease|trident|longhorn-system|mariadb-operator|trident-protect"
 
-#   THE DATA ENGINES WE RECOGNISE, AND WHAT A COPY OF THE VOLUME MISSES.
+#   DATA ENGINES RECOGNISED, AND WHAT A COPY OF THE VOLUME MISSES.
 #
-#   WHY THIS IS IN A PRE-ASSESSMENT AT ALL. Measured on a lab cluster, 19-aug-2026:
+#   WHY THIS IS IN A PRE-ASSESSMENT AT ALL.
 #   a Redis started with `--save "" --appendonly no` — a legitimate and common
 #   configuration — held 5000 keys in memory and ZERO files on its volume.
 #   `tp auto` copied it, validated it, cut it over, reported
 #   `copied 1 · validated 1 · cut over 1`, exited 0 and called the two trees
-#   identical. They were. Afterwards `DBSIZE` returned 0. We copied the
-#   nothing faithfully and signed it as a success, and no check we have could
+#   identical. They were. Afterwards `DBSIZE` returned 0. The copy was
+#   faithful to nothing and reported as a success, and no check could
 #   ever have caught it: every one of them compares the source with the
 #   destination, and both were empty.
 #
@@ -384,14 +1930,14 @@ TP_REGISTRY_OPERATORS="ActiveMQArtemis|Alertmanager|CassandraDatacenter|Central|
 #   the workload scaled underneath it.
 #
 #   THIS IS THE ONE THE REPORT NEVER SAID. The inventory named the operators
-#   and stopped there, and "there is an operator here" and "we can stop it"
+#   and stopped there, and "there is an operator here" and "it can be stopped"
 #   are different sentences. A namespace whose operator refuses zero is a
 #   namespace that may be copied HOT — and everything the engines above need
 #   before a copy is worth anything applies to exactly those.
 #
 #   Generated from the product's registry; the drift test fails in
 #   both directions, because a kind missing here is a hot copy nobody warned
-#   about and a kind invented here is a window we asked for and did not need.
+#   about and a kind invented here is a window asked for and not needed.
 TP_REFUSES_ZERO="Cluster|CouchbaseCluster|CrdbCluster|InnoDBCluster|KafkaNodePool|MongoDBCommunity|MySQLCluster|OpenshiftArtifactoryHa|PostgresCluster|Seaweed|TemporalCluster|Tenant|ZookeeperCluster|cluster|couchbasecluster|crdbcluster|innodbcluster|kafkanodepool|mongodbcommunity|openshiftartifactoryha|postgrescluster|seaweed|temporalcluster|tenant|zookeepercluster"
 
 #   The CRDs section G2 looks for, as Kind=resource pairs: one per entry of
@@ -400,6 +1946,16 @@ TP_REFUSES_ZERO="Cluster|CouchbaseCluster|CrdbCluster|InnoDBCluster|KafkaNodePoo
 #   plural.group and is matched on both; one without is matched on kind alone.
 #   Generated, not typed: a test fails on drift.
 TP_REGISTRY_CRDS="ActiveMQArtemis=activemqartemises.broker.amq.io;Alertmanager=alertmanagers.monitoring.coreos.com;CassandraDatacenter=cassandradatacenters.cassandra.datastax.com;Central=centrals.platform.stackrox.io;ClickHouseInstallation=clickhouseinstallations.clickhouse.altinity.com;ClickHouseKeeperInstallation=clickhousekeeperinstallations.clickhouse-keeper.altinity.com;Cluster=clusters.postgresql.cnpg.io;CouchbaseCluster=couchbaseclusters.couchbase.com;CrdbCluster=crdbcluster;DevWorkspace=devworkspaces.workspace.devfile.io;Dragonfly=dragonflies.dragonflydb.io;Elasticsearch=elasticsearches.elasticsearch.k8s.elastic.co;Elasticsearch.logging.openshift.io=elasticsearches.logging.openshift.io;EtcdCluster=etcdclusters.etcd-operator.cozystack.io;EtcdCluster.etcd.aenix.io=etcdclusters.etcd.aenix.io;Hazelcast=hazelcasts.hazelcast.com;InnoDBCluster=innodbclusters.mysql.oracle.com;KafkaNodePool=kafkanodepool;Keycloak=keycloaks.k8s.keycloak.org;MariaDB=mariadb;Milvus=milvuses.milvus.io;MongoDB=mongodb.mongodb.com;MongoDBCommunity=mongodbcommunity;MySQLCluster=mysqlclusters.moco.cybozu.com;MysqlCluster=mysqlclusters.mysql.presslabs.org;NexusRepo=nexusrepos.sonatype.com;OpenSearchCluster=opensearchclusters.opensearch.org;OpenshiftArtifactoryHa=openshiftartifactoryhas.charts.helm.k8s.io;PerconaServerMongoDB=perconaservermongodbs.psmdb.percona.com;PerconaXtraDBCluster=perconaxtradbclusters.pxc.percona.com;PostgresCluster=postgresclusters.postgres-operator.crunchydata.com;Prometheus=prometheuses.monitoring.coreos.com;RabbitmqCluster=rabbitmqclusters.rabbitmq.com;RedisCluster=redisclusters.redis.redis.opstreelabs.in;RedisEnterpriseCluster=redisenterpriseclusters.app.redislabs.com;ScyllaCluster=scyllaclusters.scylla.scylladb.com;Seaweed=seaweeds.seaweed.seaweedfs.com;SolrCloud=solrclouds.solr.apache.org;TemporalCluster=temporalclusters.temporal.io;Tenant=tenants.minio.min.io;ThanosRuler=thanosrulers.monitoring.coreos.com;TidbCluster=tidbclusters.pingcap.com;VMCluster=vmclusters.operator.victoriametrics.com;Valkey=valkeys.hyperspike.io;VirtualMachine=virtualmachines.kubevirt.io;ZookeeperCluster=zookeeperclusters.zookeeper.pravega.io;postgresql=postgresql;Kafka=kafkas.kafka.strimzi.io"
+
+# The field of each operator resource that sets the StorageClass of its claims.
+# Generated from storage_class_path of the product's operator registry: a test
+# fails on drift.
+TP_SC_FIELDS='{"ActiveMQArtemis":[[null,"spec.deploymentPlan.storage.storageClassName"]],"Alertmanager":[[null,"spec.storage.volumeClaimTemplate.spec.storageClassName"]],"Central":[[null,"spec.central.db.persistence.persistentVolumeClaim.storageClassName"]],"ClickHouseInstallation":[[null,"spec.templates.volumeClaimTemplates[*].spec.storageClassName"]],"ClickHouseKeeperInstallation":[[null,"spec.templates.volumeClaimTemplates[*].spec.storageClassName"]],"Cluster":[["^{name}-\\d+$","spec.storage.storageClass"],["^{name}-\\d+-wal$","spec.walStorage.storageClass"]],"Elasticsearch":[[null,"spec.nodeSets[*].volumeClaimTemplates[*].spec.storageClassName"]],"KafkaNodePool":[["^data-\\d+-.+-{name}-\\d+$","spec.storage.volumes[*].class"],["^data-.+-{name}-\\d+$","spec.storage.class"]],"Prometheus":[[null,"spec.storage.volumeClaimTemplate.spec.storageClassName"]],"RabbitmqCluster":[[null,"spec.persistence.storageClassName"]],"ThanosRuler":[[null,"spec.storage.volumeClaimTemplate.spec.storageClassName"]]}'
+
+# Operators that leave their claims without an ownerReference and name
+# themselves in the claim's labels. Generated from claim_owner of the product's
+# operator registry: a test fails on drift.
+TP_CLAIM_CONVENTIONS="KafkaNodePool|kafkanodepools.kafka.strimzi.io|strimzi.io/pool-name|strimzi.io/kind=Kafka Kafka|kafkas.kafka.strimzi.io|strimzi.io/cluster|strimzi.io/kind=Kafka"
 
 # tp_stop_strategy <kind> <how-many-other-namespaces-hold-this-kind>
 #
@@ -412,7 +1968,7 @@ TP_REGISTRY_CRDS="ActiveMQArtemis=activemqartemises.broker.amq.io;Alertmanager=a
 #                     held down and the workload scaled underneath it
 #   needs-agreement   the same, AND that controller serves other namespaces,
 #                     so holding it down suspends reconciliation there too —
-#                     which is not ours to decide
+#                     which is not the script's to decide
 #
 # A test runs this and the engine's own function over every kind the registry
 # knows and fails on the first disagreement.
@@ -437,10 +1993,10 @@ tp_stop_strategy() {
   echo hold-operator
 }
 
-#   Us. The Trident Port operator owns the product's own Deployment through a
-#   TridentPort CR, so a run in a cluster where we are already installed
-#   listed US as an unknown operator to go and validate. Excluded by KIND AND
-#   API GROUP, not by namespace or name: a customer can install us anywhere,
+#   Itself. The Trident Port operator owns the product's own Deployment through a
+#   TridentPort CR, so a run in a cluster where the product is already installed
+#   listed itself as an unknown operator to go and validate. Excluded by KIND AND
+#   API GROUP, not by namespace or name: it can be installed anywhere,
 #   and a customer resource of their own called `trident-port` in some other
 #   group is a real finding that must still be reported.
 TP_OUR_OWN_KIND="TridentPort"
@@ -589,6 +2145,27 @@ TP_CONVENTIONS
   return 0
 }
 
+# tp_flux_list: every Kustomization and HelmRelease with what it applies and
+# from which source object. Names and paths only.
+tp_flux_list() {
+  _fk=0; _fh=0
+  if $HAVE_JQ; then
+    tp_read "the Flux Kustomization list" "$TP_RD/tp-fk.$TP_RUN" $K get kustomizations.kustomize.toolkit.fluxcd.io -A -o json; _fk=$?
+    [ $_fk -ne 0 ] || jq -r '.items[]? |
+      "   Kustomization \(.metadata.namespace)/\(.metadata.name)  source=\(.spec.sourceRef.kind // "-")/\(.spec.sourceRef.name // "-")  path=\(.spec.path // "./")  suspended=\(.spec.suspend == true)"' \
+      "$TP_RD/tp-fk.$TP_RUN" 2>/dev/null
+    tp_read "the Flux HelmRelease list" "$TP_RD/tp-fh.$TP_RUN" $K get helmreleases.helm.toolkit.fluxcd.io -A -o json; _fh=$?
+    [ $_fh -ne 0 ] || jq -r '.items[]? |
+      "   HelmRelease \(.metadata.namespace)/\(.metadata.name)  chart=\(.spec.chart.spec.chart // .spec.chartRef.name // "-") \(.spec.chart.spec.version // "")  source=\(.spec.chart.spec.sourceRef.kind // .spec.chartRef.kind // "-")/\(.spec.chart.spec.sourceRef.name // .spec.chartRef.name // "-")  suspended=\(.spec.suspend == true)"' \
+      "$TP_RD/tp-fh.$TP_RUN" 2>/dev/null
+    rm -f "$TP_RD/tp-fk.$TP_RUN" "$TP_RD/tp-fh.$TP_RUN"
+  else
+    tp_show "the Flux Kustomization list" $K get kustomizations.kustomize.toolkit.fluxcd.io -A --no-headers -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name; _fk=$?
+    tp_show "the Flux HelmRelease list" $K get helmreleases.helm.toolkit.fluxcd.io -A --no-headers -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name; _fh=$?
+  fi
+  if [ $_fk -eq 2 ] && [ $_fh -eq 2 ]; then echo "   no Flux"; fi
+}
+
 # ── ARGO CD AND ARGO WORKFLOWS: HOW THEY ARE SET UP ─────────────────────────
 #
 # READ-ONLY (`get` only), and it never turns an instrument that cannot see
@@ -630,7 +2207,7 @@ tp_argo_read() {
 }
 
 tp_argo_probe() {
-  _tmp="/tmp/tp-argo.$$"
+  _tmp="${TP_RD:-/tmp}/tp-argo.$$"
   echo "-- Argo CD ApplicationSets and Applications (read-only) --"
   $HAVE_JQ || echo "   NOTE: jq is missing, so no list can be counted: every count below is unreadable."
 
@@ -714,19 +2291,24 @@ hr() { printf '%s\n' "═══════════════════�
 sec() { echo; hr; echo "  $*"; hr; }
 
 echo "Trident Port — pre-engagement inventory"
-echo "  client   $K        context  $CTX"
+echo "  client   $TP_CLI        context  $CTX"
 echo "  date     $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 $HAVE_JQ || echo "  NOTE: jq is missing. The per-claim detail and the CSV need it."
 
 # ── which namespaces ────────────────────────────────────────────────────────
+TP_NS_UNREAD=""
 if [ -n "$NS_FILTER" ]; then
   NAMESPACES=$(echo "$NS_FILTER" | tr ',' ' ')
+  for TP_F_NS in $NAMESPACES; do
+    tp_read "the claim list of namespace $TP_F_NS" "$TP_RD/tp-ns.$TP_RUN" $K get pvc -n "$TP_F_NS" --no-headers \
+      || TP_NS_UNREAD=$TP_WHY
+  done
+  rm -f "$TP_RD/tp-ns.$TP_RUN"
 else
-  TP_NS_UNREAD=""
   if tp_read "the claim list (needed to find the namespaces)" "$TP_RD/tp-ns.$TP_RUN" $K get pvc -A --no-headers; then
     NAMESPACES=$(awk '{print $1}' "$TP_RD/tp-ns.$TP_RUN" | sort -u)
   else
-    NAMESPACES=""; TP_NS_UNREAD=$(tail -n 1 "$TP_UNREAD_LOG" | cut -f2)
+    NAMESPACES=""; TP_NS_UNREAD=$TP_WHY
   fi
   rm -f "$TP_RD/tp-ns.$TP_RUN"
 fi
@@ -736,8 +2318,8 @@ NS_COUNT=$(echo "$NAMESPACES" | tr ' ' '\n' | grep -c . || echo 0)
 sec "A. CAN THIS CLUSTER MIGRATE AT ALL"
 
 # An inventory of an estate that is still coming up reads EXACTLY like an
-# inventory of a settled one, and that is the whole danger. Measured on a
-# lab cluster on 19-aug-2026: this ran minutes after the estate was
+# inventory of a settled one, and that is the whole danger. Run minutes
+# after an estate is
 # bootstrapped, the CockroachDB StatefulSet did not exist yet, and the report
 # said its namespace had one operator. Re-run with everything up, it had two.
 # Nothing in the first report looked incomplete.
@@ -750,7 +2332,7 @@ sec "A. CAN THIS CLUSTER MIGRATE AT ALL"
 # THE CUT-OFF IS A STRING, AND ON PURPOSE. The obvious way to write this is
 # `now - (.metadata.creationTimestamp | fromdateiso8601) < 600` in jq, and it
 # is wrong on most machines: jq 1.6's fromdateiso8601 goes through the local
-# timezone. Measured here, TZ=CEST, on a timestamp generated seconds earlier:
+# timezone. With TZ=CEST, on a timestamp generated seconds earlier:
 #
 #     $ jq -n 'now - ("2026-08-19T13:11:54Z" | fromdateiso8601)'
 #     -3599.07
@@ -888,7 +2470,7 @@ elif [ -n "$TP_T_OPERATOR" ] || $TP_T_CRD; then
     tp_t_unread "orchestrator" "$TP_T_ORCH_WHY" "the TridentOrchestrator list"
   else
     echo "   There is no TridentOrchestrator, so no Trident controller is running and no backend exists."
-    echo "   The destination does not exist yet. Building it is our job."
+    echo "   The destination does not exist yet. It is built during the engagement."
   fi
 elif [ "$TP_T_RC" -ne 0 ] || $TP_T_CRD_UNREAD; then
   echo "   unknown: the Deployments or the TridentOrchestrator CRD of this cluster could not be"
@@ -896,7 +2478,7 @@ elif [ "$TP_T_RC" -ne 0 ] || $TP_T_CRD_UNREAD; then
   [ -n "$TP_T_DEPLOYS_WHY$TP_T_ORCH_WHY" ] && echo "   kubectl said: ${TP_T_DEPLOYS_WHY:-$TP_T_ORCH_WHY}"
 else
   echo "   NOT INSTALLED — no Trident operator, no orchestrator and no controller found in any"
-  echo "   namespace. The destination does not exist yet. Building it is our job."
+  echo "   namespace. The destination does not exist yet. It is built during the engagement."
 fi
 [ "$TP_T_ERR" = /dev/null ] || rm -f "$TP_T_ERR"
 echo "   Qtree import is Tech Preview from 26.06. Below that an"
@@ -909,7 +2491,7 @@ if tp_read "the node list" "$TP_RD/tp-nodes.$TP_RUN" $K get nodes -o custom-colu
 fi
 rm -f "$TP_RD/tp-nodes.$TP_RUN"
 echo "-- Node load (for concurrency) --"
-if [ "$K" = oc ]; then oc adm top nodes 2>&1; else $K top nodes 2>&1; fi | sed 's/^/   /' | head -6
+if [ "${TP_CLI:-$K}" = oc ]; then oc adm top nodes 2>&1; else $K top nodes 2>&1; fi | sed 's/^/   /' | head -6
 echo "   If that failed there is no metrics-server: concurrency becomes an"
 echo "   ESTIMATE, not a measurement. Say so rather than quoting the number."
 
@@ -930,8 +2512,10 @@ else
   TP_NM_NODES_OK=0; TP_NM_PODS_OK=0; TP_NM_METRICS_OK=0
   if [ -n "$TP_NM_DIR" ]; then
     TP_RD_QUIET=1 tp_read "the node documents" "$TP_NM_DIR/nodes" $K get nodes -o json && TP_NM_NODES_OK=1
-    [ "$TP_NM_NODES_OK" = 1 ] || TP_NM_WHY=$(tail -n 1 "$TP_UNREAD_LOG" | cut -f2)
+    [ "$TP_NM_NODES_OK" = 1 ] || TP_NM_WHY=$TP_WHY
     TP_RD_QUIET=1 tp_read "the pod list (cluster-wide)" "$TP_NM_DIR/pods" $K get pods -A -o json && TP_NM_PODS_OK=1
+    TP_NM_STREAM=false
+    if [ -n "${TP_NS_FILE:-}" ] && [ "${TP_NS_PASS:-}" != "0" ]; then TP_NM_STREAM=true; fi
     TP_RD_QUIET=1 tp_read "the node metrics" "$TP_NM_DIR/metrics" $K get --raw /apis/metrics.k8s.io/v1beta1/nodes \
       && jq -e '(.items // []) | length > 0' "$TP_NM_DIR/metrics" >/dev/null 2>&1 && TP_NM_METRICS_OK=1
     [ "$TP_NM_PODS_OK" = 1 ] || echo '{"items":[]}' >"$TP_NM_DIR/pods"
@@ -941,6 +2525,10 @@ else
     echo "   unknown: the nodes could not be read${TP_NM_WHY:+ ($TP_NM_WHY)}."
   else
     echo "   XCP starts with ${TP_XCP_MIN_MIB} MiB free on the node. One copier takes about ${TP_XCP_COPIER_MIB} MiB and a verify about ${TP_XCP_VERIFY_MIB} MiB."
+    { if ${TP_NM_STREAM:-false}; then
+      python3 -I "${TP_NS_FILE:-}" nodes "$TP_NM_DIR/nodes" "$TP_NM_DIR/pods" "$TP_NM_DIR/metrics" "$TP_NM_PODS_OK" \
+        "$TP_XCP_MIN_MIB" "$TP_XCP_COPIER_MIB"
+    else
     jq -r --slurpfile pods "$TP_NM_DIR/pods" --slurpfile met "$TP_NM_DIR/metrics" \
       --argjson t "$TP_XCP_MIN_MIB" --argjson c "$TP_XCP_COPIER_MIB" \
       --argjson podsok "$TP_NM_PODS_OK" '
@@ -979,9 +2567,16 @@ else
           (if $fm == null then "not available" else fit($fm) end) ]
       | @tsv' "$TP_NM_DIR/nodes" 2>/dev/null \
       | awk -F'\t' '{ printf "   %-22s allocatable %s, requested %s, free by requests %s, free now %s | XCP copiers: %s by requests, %s by free memory\n", $1, $2, $3, $4, $5, $6, $7 }'
+    fi; } >"$TP_NM_DIR/table" 2>/dev/null
+    TP_NM_RC=$?
+    if [ "$TP_NM_RC" = 0 ] && [ -s "$TP_NM_DIR/table" ]; then
+      cat "$TP_NM_DIR/table"
+    else
+      echo "   unknown: the memory of each node could not be worked out from what was read."
+    fi
     [ "$TP_NM_PODS_OK" = 1 ] || echo "   Pod requests unknown: the pods could not be read, so no node count by requests is given."
     if [ "$TP_NM_METRICS_OK" != 1 ]; then
-      echo "   Free now: not available. There is no metrics server (or it was not readable) here,"
+      echo "   Free now: unknown. There is no metrics server (or it was not readable) here,"
       echo "   so the count by free memory is not given and nothing is estimated in its place."
     fi
     echo "   How it is counted: free is the allocatable memory minus the memory the pods on the node"
@@ -1040,21 +2635,16 @@ tp_show "the StorageClass list" $K get sc -o custom-columns=NAME:.metadata.name,
 echo
 echo "-- Trident backends: where the array is, which SVM, which driver --"
 echo "   (a backend made with tridentctl has NO tbc; that is normal)"
-tp_show "the TridentBackendConfig list" $K get tbc -n trident -o custom-columns=NAME:.metadata.name,BACKEND:.spec.backendName,DRIVER:.spec.storageDriverName,SVM:.spec.svm,MGMT:.spec.managementLIF,DATA:.spec.dataLIF,PREFIX:.spec.storagePrefix,SECRET:.spec.credentials.name --no-headers
+TP_MGMT_COL=",MGMT:.spec.managementLIF"
+command -v python3 >/dev/null 2>&1 || TP_MGMT_COL=""
+tp_show "the TridentBackendConfig list" $K get tbc -n trident -o custom-columns=NAME:.metadata.name,BACKEND:.spec.backendName,DRIVER:.spec.storageDriverName,SVM:.spec.svm$TP_MGMT_COL,DATA:.spec.dataLIF,PREFIX:.spec.storagePrefix,SECRET:.spec.credentials.name --no-headers
 tp_show "the TridentBackend list" $K get tbe -n trident -o custom-columns=NAME:.metadata.name,BACKEND:.backendName,STATE:.state,ONLINE:.online --no-headers
 echo "   Anything but online provisions nothing, and the failure shows up on"
 echo "   a PVC stuck Pending rather than on the backend."
 if tp_read "the tridentctl backend list" "$TP_RD/tp-tctl.$TP_RUN" $K exec -n trident deploy/trident-controller -c trident-main -- tridentctl get backend -o json; then
-{ $HAVE_JQ && jq -r '.items[]? |
-        # tridentctl nests everything under .config and spells the driver
-        # differently from the TBC. Reading the TBC key here printed a null
-        # driver and an empty object for the prefix on a real cluster.
-        "   \(.name)\t\(.config.storageDriverName // .storageDriverName // "-")" +
-        "\tsvm=\(.config.svm // "-")" +
-        "\tmgmt=\(.config.managementLIF // "-")" +
-        "\tdata=\(.config.dataLIF // "-")" +
-        "\tprefix=\(if (.config.storagePrefix|type) == "string" then .config.storagePrefix else "-" end)"' \
-      || cat; } 2>/dev/null < "$TP_RD/tp-tctl.$TP_RUN"
+# tridentctl nests everything under .config and spells the driver differently
+# from the TBC.
+tp_only tridentctl < "$TP_RD/tp-tctl.$TP_RUN"
 fi
 rm -f "$TP_RD/tp-tctl.$TP_RUN"
 
@@ -1201,8 +2791,7 @@ WHY THIS EXISTS. A customer who runs Ceph (or OpenShift Data Foundation) has
 usually been sold, or has bought, a topology: one Ceph stretched over two
 sites, two clusters that replicate to each other, or two clusters that know
 nothing about each other. What the NetApp side has to promise depends on
-which one it is, and the pre-assessment used to say nothing. This reads it
-from the cluster and states it in one line.
+which one it is. This reads it from the cluster and states it in one line.
 
 HOW IT STAYS HONEST. Every read arrives as one of three states and they are
 never merged:
@@ -1221,7 +2810,7 @@ pre-engagement script runs on a machine that has no copy of the product, so
 this exact text is embedded in ``pre-engagement/tp-pre.sh`` and a test
 compares the two byte for byte. Edit it here, then re-embed.
 
-Nothing in this module has been measured against a real Ceph stretch cluster.
+Nothing in this module is verified against a real Ceph stretch cluster.
 It reads the documented fields of the Rook, ODF, csi-addons and Ramen APIs.
 """
 
@@ -1759,9 +3348,20 @@ fi
 # Column order: fsType sits next to tridentBackend — both answer "what would
 # the destination need to match" — and annotations sits right after labels,
 # the same key=value|-joined shape it already uses.
-printf 'namespace,claim,storageClass,volumeMode,accessModes,size,holder,ownerKind,fromTemplate,cutover,pod,pv,tridentBackend,fsType,labels,annotations,operator,operatorSupported,olmCsv,gitops,helmRelease,platform,route,destNameNote\n' > "$CSV"
+TP_ONE_PASS=false
+if [ -n "${TP_NS_FILE:-}" ] && $HAVE_JQ && [ "${TP_NS_PASS:-}" != "0" ]; then TP_ONE_PASS=true; fi
+printf 'namespace,claim,storageClass,volumeMode,accessModes,size,holder,ownerKind,fromTemplate,cutover,pod,pv,tridentBackend,fsType,labels,annotations,operator,operatorSupported,olmCsv,gitops,helmRelease,platform,route,destNameNote,claimState,createdBy,controlChain,certainty,evidence,copyOf,replicas,leader,storageClassSetIn,argoRepo,argoPath,pod_controller,customResource,snapshots,application,applicationType,gitRepo,gitPath,servesClaims\n' > "$CSV"
 
-for NS in $NAMESPACES; do
+if $TP_ONE_PASS; then
+  # The same lines and rows as the loop below, in one process over what was read.
+  printf '%s\n' $NAMESPACES | TP_SC_TBC_MAP="$TP_SC_TBC_MAP" TP_SC_FSTYPE_MAP="$TP_SC_FSTYPE_MAP" TP_SC_WHY="${TP_SC_WHY:-}" \
+    TP_UNREAD_LOG="$TP_UNREAD_LOG" TP_OUR_OWN_KIND="$TP_OUR_OWN_KIND" TP_OUR_OWN_GROUP="$TP_OUR_OWN_GROUP" \
+    TP_OWNERSHIP_CONVENTIONS="$TP_OWNERSHIP_CONVENTIONS" python3 -I "${TP_NS_FILE:-}" claims "$CSV" \
+    || { TP_ONE_PASS=false; echo "   unknown: the one-pass read of the namespaces failed, they are read one by one."; }
+fi
+TP_C_NAMESPACES=$NAMESPACES
+$TP_ONE_PASS && TP_C_NAMESPACES=""
+for NS in $TP_C_NAMESPACES; do
   [ -z "$NS" ] && continue
   echo
   echo "── $NS ─────────────────────────────────────────────────────────"
@@ -1769,11 +3369,11 @@ for NS in $NAMESPACES; do
 
   if $HAVE_JQ; then
     echo "   workloads:"
-    tp_read "the workloads of namespace $NS" /tmp/tp-w.$$ $K get deploy,sts,ds -n "$NS" -o json || true
+    tp_read "the workloads of namespace $NS" "${TP_RD:-/tmp}/tp-w.$$" $K get deploy,sts,ds -n "$NS" -o json || true
     jq -r '.items[]? |
       "     \(.kind)/\(.metadata.name)  replicas=\(.spec.replicas // 1)" +
       # Declared is not running. A StatefulSet that says replicas=3 with one
-      # pod up produces one claim, and the report then reads as if we had
+      # pod up produces one claim, and the report then reads as if the script had
       # missed two. Say which it is, because a claim whose pod never started
       # may also hold nothing.
       (if ((.status.readyReplicas // 0) != (.spec.replicas // 1))
@@ -1781,14 +3381,14 @@ for NS in $NAMESPACES; do
       "  owner=\(((.metadata.ownerReferences // []) | map(.kind) | join(",")) // "-")" +
       (if ((.spec.volumeClaimTemplates // []) | length) > 0
        then "  vct=\((.spec.volumeClaimTemplates | map(.metadata.name) | join(",")))  -> PV-SWAP cutover"
-       else "" end)' /tmp/tp-w.$$ 2>/dev/null
+       else "" end)' "${TP_RD:-/tmp}/tp-w.$$" 2>/dev/null
 
     # An operator above any of them means scaling what it manages achieves
     # nothing, because it reconciles back in seconds. Asked through the same
     # function section D uses — this line used to have its own weaker copy of
     # the question, and a namespace could be called operator-free here and
     # operator-owned there.
-    OPERATOR=$(tp_operator_owners "$NS" /tmp/tp-w.$$ | awk -F'\t' '$3 != "ours"' | sort -u)
+    OPERATOR=$(tp_operator_owners "$NS" "${TP_RD:-/tmp}/tp-w.$$" | awk -F'\t' '$3 != "ours"' | sort -u)
     TP_OWN_WHY=$(tp_owners_why "$NS")
     [ -n "$TP_OWN_WHY" ] && echo "   unknown: whether an operator owns anything here, because $TP_OWN_WHY."
     [ -n "$OPERATOR" ] && {
@@ -1800,13 +3400,13 @@ for NS in $NAMESPACES; do
     # the bare-pod check, the subPath check and the CSV row all ask this same
     # question of the same pods — this used to be four separate `$K get pods`
     # calls per namespace.
-    tp_read "the pods of namespace $NS" /tmp/tp-p.$$ $K get pods -n "$NS" -o json || true
+    tp_read "the pods of namespace $NS" "${TP_RD:-/tmp}/tp-p.$$" $K get pods -n "$NS" -o json || true
 
     echo "   what mounts what:"
     jq -r '
       .items[]? | . as $p | ($p.spec.volumes // [])[] |
       select(.persistentVolumeClaim) |
-      "     \($p.metadata.name) -> \(.persistentVolumeClaim.claimName)"' /tmp/tp-p.$$ 2>/dev/null
+      "     \($p.metadata.name) -> \(.persistentVolumeClaim.claimName)"' "${TP_RD:-/tmp}/tp-p.$$" 2>/dev/null
 
     # Things that hold a claim and are NOT running right now. A CronJob has
     # no pod between firings, so it appears in neither the workload list nor
@@ -1815,7 +3415,7 @@ for NS in $NAMESPACES; do
     # This is the one class of holder that cannot be found by looking at what
     # is up.
     SCHEDULED=""
-    tp_read "the CronJobs and Jobs of namespace $NS" /tmp/tp-s.$$ $K get cronjob,job -n "$NS" -o json || echo '{"items":[]}' > /tmp/tp-s.$$
+    tp_read "the CronJobs and Jobs of namespace $NS" "${TP_RD:-/tmp}/tp-s.$$" $K get cronjob,job -n "$NS" -o json || echo '{"items":[]}' > "${TP_RD:-/tmp}/tp-s.$$"
     SCHEDULED=$(jq -r '
       .items[]? | . as $w
       | ((.spec.jobTemplate.spec.template.spec.volumes // [])
@@ -1824,8 +3424,8 @@ for NS in $NAMESPACES; do
       | "     \(.persistentVolumeClaim.claimName)  <- \($w.kind)/\($w.metadata.name)"
         + (if $w.spec.schedule then "  schedule: \($w.spec.schedule)" else "" end)
         + (if $w.spec.suspend == true then "  (SUSPENDED)" else "" end)' \
-      /tmp/tp-s.$$ 2>/dev/null | sort -u)
-    rm -f /tmp/tp-s.$$
+      "${TP_RD:-/tmp}/tp-s.$$" 2>/dev/null | sort -u)
+    rm -f "${TP_RD:-/tmp}/tp-s.$$"
     [ -n "$SCHEDULED" ] && {
       echo "   *** HOLDS A CLAIM AND IS NOT ALWAYS RUNNING ***"
       echo "$SCHEDULED"
@@ -1844,7 +3444,7 @@ for NS in $NAMESPACES; do
       .items[]? | select((.metadata.ownerReferences // []) | length == 0)
       | . as $p | ($p.spec.volumes // [])[] | select(.persistentVolumeClaim)
       | "     \(.persistentVolumeClaim.claimName)  held by pod/\($p.metadata.name)"' \
-      /tmp/tp-p.$$ 2>/dev/null | sort -u)
+      "${TP_RD:-/tmp}/tp-p.$$" 2>/dev/null | sort -u)
     [ -n "$BARE" ] && {
       echo "   *** BARE PODS — no controller owns these ***"
       echo "$BARE"
@@ -1865,7 +3465,7 @@ for NS in $NAMESPACES; do
       | $p.spec.containers[]? | (.volumeMounts // [])[]
       | select(.subPath)
       | . as $m | ($pvc[] | select(.name == $m.name))
-      | "     \(.claim) is mounted at subPath \($m.subPath)"' /tmp/tp-p.$$ 2>/dev/null | sort -u)
+      | "     \(.claim) is mounted at subPath \($m.subPath)"' "${TP_RD:-/tmp}/tp-p.$$" 2>/dev/null | sort -u)
     [ -n "$SUBPATHS" ] && { echo "   mounted with a subPath:"; echo "$SUBPATHS"; }
 
     # one CSV row per claim. holder/ownerKind/fromTemplate/cutover thread
@@ -1876,9 +3476,9 @@ for NS in $NAMESPACES; do
     # fetched below. fsType and annotations: fsType comes from
     # $scfstype, same StorageClass-name lookup pattern as $sctbc above it;
     # annotations reads the same PVC JSON as labels, one line down.
-    if tp_read "the claim detail of namespace $NS, so no CSV row was written for it" /tmp/tp-c.$$ $K get pvc -n "$NS" -o json; then
+    if tp_read "the claim detail of namespace $NS, so no CSV row was written for it" "${TP_RD:-/tmp}/tp-c.$$" $K get pvc -n "$NS" -o json; then
     jq -r --arg ns "$NS" \
-      --slurpfile tpw /tmp/tp-w.$$ --slurpfile tpp /tmp/tp-p.$$ \
+      --slurpfile tpw "${TP_RD:-/tmp}/tp-w.$$" --slurpfile tpp "${TP_RD:-/tmp}/tp-p.$$" \
       --argjson sctbc "$TP_SC_TBC_MAP" --argjson scfstype "$TP_SC_FSTYPE_MAP" --arg scwhy "$TP_SC_WHY" '
       # Where a claim is held, and how it would be cut over — checked in
       # decreasing order of certainty, not decreasing importance:
@@ -1932,17 +3532,40 @@ for NS in $NAMESPACES; do
        ($c.spec.volumeName // "-"),
        ($sctbc[($c.spec.storageClassName // "")] // (if $scwhy != "" then $scwhy else "-" end)),
        ($scfstype[($c.spec.storageClassName // "")] // (if $scwhy != "" then $scwhy else "-" end)),
-       ( (($c.metadata.labels // {}) | to_entries | map("\(.key)=\(.value)") | join("|")) as $lbls
+       ( (($c.metadata.labels // {}) | to_entries
+           # Exact keys only keep their value. A label is free text.
+           | map(if (.key | IN("app", "app.kubernetes.io/name", "app.kubernetes.io/instance",
+                              "app.kubernetes.io/component", "app.kubernetes.io/part-of",
+                              "app.kubernetes.io/managed-by", "app.kubernetes.io/version", "helm.sh/chart",
+                              "trident-port.io/role", "trident-port.io/root-claim"))
+                 then "\(.key)=\(.value)" else "\(.key)=<omitted>" end)
+           | join("|")) as $lbls
          | if $lbls == "" then "-" else $lbls end ),
-       ( (($c.metadata.annotations // {}) | to_entries | map("\(.key)=\(.value)") | join("|")) as $annos
+       ( (($c.metadata.annotations // {}) | to_entries
+           | map(select(.key != "kubectl.kubernetes.io/last-applied-configuration")
+             # Exact keys, never a prefix: any key can be written under a domain.
+             | if (.key | IN("backup.velero.io/backup-volumes", "volume.kubernetes.io/storage-provisioner",
+                             "volume.beta.kubernetes.io/storage-provisioner", "volume.kubernetes.io/selected-node",
+                             "pv.kubernetes.io/bind-completed", "pv.kubernetes.io/bound-by-controller",
+                             "meta.helm.sh/release-name", "meta.helm.sh/release-namespace",
+                             "argocd.argoproj.io/tracking-id", "cdi.kubevirt.io/storage.contentType",
+                             "trident.netapp.io/reclaimPolicy", "trident.netapp.io/snapshotPolicy",
+                             "trident.netapp.io/unixPermissions", "trident.netapp.io/exportPolicy",
+                             "trident.netapp.io/cloneFromPVC"))
+               then "\(.key)=\(.value | tostring | gsub("[\r\n]+"; " "))"
+               else "\(.key)=<omitted>" end)
+           | join("|")) as $annos
          | if $annos == "" then "-" else $annos end ),
        # The last eight columns (who manages the claim, and its route) are filled in
        # by the inventory step below, which reads the owners. Until then, and if
        # that step cannot run, they say so: never empty, never "none".
-       "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown"
-      ] | @csv' /tmp/tp-c.$$ >> "$CSV" 2>/dev/null
+       "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown",
+       "unknown", "unknown", "unknown", "unknown", "unknown",
+       "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown",
+       "unknown", "unknown", "unknown", "unknown", "unknown"
+      ] | @csv' "${TP_RD:-/tmp}/tp-c.$$" >> "$CSV" 2>/dev/null
     fi
-    rm -f /tmp/tp-w.$$ /tmp/tp-p.$$ /tmp/tp-c.$$
+    rm -f "${TP_RD:-/tmp}/tp-w.$$" "${TP_RD:-/tmp}/tp-p.$$" "${TP_RD:-/tmp}/tp-c.$$"
   fi
 
   # Leftovers from an earlier attempt: a -tp-dest claim means a run started
@@ -1962,25 +3585,34 @@ echo "-- GitOps --"
 tp_read "the Argo CD Application list" "$TP_RD/tp-argo.$TP_RUN" $K get applications.argoproj.io -A -o json
 case $? in
   0) if $HAVE_JQ; then
-       jq -r '.items[]? |
-  "   \(.metadata.namespace)/\(.metadata.name)  dest=\(.spec.destination.namespace)  sync=\(.spec.syncPolicy)"' "$TP_RD/tp-argo.$TP_RUN" 2>/dev/null \
+       # Only what is used: automated, prune, selfHeal and known sync options.
+       # The policy object carries the labels and annotations of the namespace.
+       jq -r '.items[]? | (.spec.syncPolicy // {}) as $p
+  | "   \(.metadata.namespace)/\(.metadata.name)  dest=\(.spec.destination.namespace)  sync=" +
+    (if $p.automated != null
+     then "automated prune=\($p.automated.prune == true) selfHeal=\($p.automated.selfHeal == true)"
+     else "manual" end) +
+    ([($p.syncOptions // [])[] | select(IN("CreateNamespace=true", "PruneLast=true", "ApplyOutOfSyncOnly=true",
+        "ServerSideApply=true", "Replace=true", "RespectIgnoreDifferences=true", "FailOnSharedResource=true",
+        "Validate=false", "SkipDryRunOnMissingResource=true", "Prune=false", "Delete=false",
+        "PrunePropagationPolicy=foreground", "PrunePropagationPolicy=background", "PrunePropagationPolicy=orphan"))]
+     | if length > 0 then " options=" + join(",") else "" end)' "$TP_RD/tp-argo.$TP_RUN" 2>/dev/null \
          || { tp_note_unread "the Argo CD Application list" "jq could not parse it"; echo "   unknown: the Argo CD Application list could not be parsed."; }
-     else cat "$TP_RD/tp-argo.$TP_RUN"; fi ;;
+     else tp_only argo < "$TP_RD/tp-argo.$TP_RUN"; fi ;;
   2) echo "   no Argo CD" ;;
 esac
 rm -f "$TP_RD/tp-argo.$TP_RUN"
-tp_show "the Flux Kustomization list" $K get kustomizations.kustomize.toolkit.fluxcd.io -A --no-headers -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name,SUSPEND:.spec.suspend
-[ $? -eq 2 ] && echo "   no Flux"
+tp_flux_list
 echo "   'automated: {}' — an EMPTY dict — IS auto-sync. The key is the"
-echo "   switch, not its contents, which is why the whole syncPolicy prints."
+echo "   switch, not its contents, and it prints as sync=automated."
 echo
 tp_argo_probe
 
 echo
 echo "-- Anything that owns or re-creates a claim (provisioner-agnostic) --"
 echo "   It does not matter whether it is a database operator, a KubeVirt VM,"
-echo "   a Harvester VM or something we have never seen. What matters is that"
-echo "   a controller references the claim and will put back what we change."
+echo "   a Harvester VM or something never seen before. What matters is that"
+echo "   a controller references the claim and will put back what is changed."
 TP_SWEEP_RES=""; TP_SWEEP_BAD=""
 if tp_read "the list of resource types (for the sweep of controllers that reference a claim)" "$TP_RD/tp-apires.$TP_RUN" $K api-resources --namespaced=true --verbs=list -o name; then
   TP_SWEEP_RES=$(cat "$TP_RD/tp-apires.$TP_RUN")
@@ -1988,17 +3620,23 @@ fi
 rm -f "$TP_RD/tp-apires.$TP_RUN"
 for R in $(printf '%s\n' "$TP_SWEEP_RES" \
            | grep -vE '^(pods|events|endpoints|configmaps|secrets|serviceaccounts|services|controllerrevisions\.apps|endpointslices\.discovery\.k8s\.io|leases\.coordination\.k8s\.io|persistentvolumeclaims|replicasets\.apps|deployments\.apps|statefulsets\.apps|daemonsets\.apps)$'); do
-  if TP_RD_QUIET=1 tp_read "the $R list (sweep for controllers that reference a claim)" "$TP_RD/tp-sweep.$TP_RUN" $K get "$R" -A -o json; then
-    HITS=$(grep -oE '"(claimName|persistentVolumeClaimName)": *"[^"]+"' "$TP_RD/tp-sweep.$TP_RUN" | sort -u | head -6)
-    [ -n "$HITS" ] && echo "   $R -> $(echo "$HITS" | tr '\n' ' ')"
-  elif [ $? -eq 1 ]; then
+  TP_SWEEP_GOT=1
+  if $K get "$R" -A -o json >"$TP_RD/tp-sweep.$TP_RUN" 2>"$TP_RD/tp-sweep-err.$TP_RUN"; then
+    TP_SWEEP_GOT=0
+  elif ! grep -qiE "doesn't have a resource type|could not find the requested resource|no matches for kind" "$TP_RD/tp-sweep-err.$TP_RUN"; then
     TP_SWEEP_BAD="$TP_SWEEP_BAD $R"
   fi
-  rm -f "$TP_RD/tp-sweep.$TP_RUN"
+  if [ "$TP_SWEEP_GOT" -eq 0 ]; then
+    HITS=$(grep -oE '"(claimName|persistentVolumeClaimName)": *"[^"]+"' "$TP_RD/tp-sweep.$TP_RUN" | sort -u | head -6)
+    [ -n "$HITS" ] && echo "   $R -> $(echo "$HITS" | tr '\n' ' ')"
+  fi
+  rm -f "$TP_RD/tp-sweep.$TP_RUN" "$TP_RD/tp-sweep-err.$TP_RUN"
 done
 if [ -n "$TP_SWEEP_BAD" ]; then
-  echo "   unknown: these resource types could not be read, so nothing is known about what they reference:"
-  echo "  $TP_SWEEP_BAD" | fold -s -w 90 | sed 's/^/   /'
+  _n=$(printf '%s\n' $TP_SWEEP_BAD | grep -c .)
+  echo "   unknown: $_n types could not be read: $(printf '%s\n' $TP_SWEEP_BAD | head -12 | paste -sd, -)$([ "$_n" -gt 12 ] && echo ', ...')"
+  echo "   Whether one of them references a claim is not known. --print-clusterrole grants them."
+  tp_note_unread "the sweep for controllers that reference a claim" "$_n types could not be read"
 fi
 echo "   (the migration's own migrate-*/validate-* Jobs appear here if a run"
 echo "    has already happened; they are not a finding)"
@@ -2014,6 +3652,8 @@ echo "-- Virtual machine disks --"
 TP_VMCRD_RC=0
 TP_RD_QUIET=1 tp_read "the VirtualMachine CRD" "$TP_RD/tp-vmcrd.$TP_RUN" $K get crd virtualmachines.kubevirt.io || TP_VMCRD_RC=$?
 rm -f "$TP_RD/tp-vmcrd.$TP_RUN"
+# The CRD may be forbidden while the machines are listable.
+if [ "$TP_VMCRD_RC" -eq 1 ] && $K get vm -A --no-headers >/dev/null 2>&1; then TP_VMCRD_RC=0; fi
 if [ "$TP_VMCRD_RC" -eq 1 ]; then
   echo "   unknown: whether KubeVirt is installed, because its CRD could not be read ($(tail -n 1 "$TP_UNREAD_LOG" | cut -f2))."
 elif [ "$TP_VMCRD_RC" -eq 0 ]; then
@@ -2075,13 +3715,22 @@ fi
 
 echo
 TP_OPERATORS_TSV=""
-echo "-- OPERATORS: what owns the workloads, and do we have a stop for it --"
+echo "-- OPERATORS: what owns the workloads, and is there a stop for it --"
 # The detection is tp_operator_owners, defined at the top of this file: an
 # ownerReference, and where there is none the label conventions the product's
 # own registry records, with the custom resource confirmed to exist.
 if $HAVE_JQ; then
   FOUND=""; UNCLAIMED_ALL=""; TP_OWNERS_UNREAD=""
-  for NS in $NAMESPACES; do
+  TP_D_NAMESPACES=$NAMESPACES
+  if ${TP_ONE_PASS:-false} && printf '%s\n' $NAMESPACES | TP_UNREAD_LOG="$TP_UNREAD_LOG" TP_OUR_OWN_KIND="$TP_OUR_OWN_KIND" \
+      TP_OUR_OWN_GROUP="$TP_OUR_OWN_GROUP" TP_OWNERSHIP_CONVENTIONS="$TP_OWNERSHIP_CONVENTIONS" \
+      python3 -I "${TP_NS_FILE:-}" owners "$TP_RD_DIR"; then
+    TP_D_NAMESPACES=""
+    FOUND=$(cat "$TP_RD_DIR/tp-owners-found"); [ -n "$FOUND" ] && FOUND="$FOUND"$'\n'
+    UNCLAIMED_ALL=$(cat "$TP_RD_DIR/tp-owners-unclaimed"); [ -n "$UNCLAIMED_ALL" ] && UNCLAIMED_ALL="$UNCLAIMED_ALL"$'\n'
+    TP_OWNERS_UNREAD=$(cat "$TP_RD_DIR/tp-owners-unread"); [ -n "$TP_OWNERS_UNREAD" ] && TP_OWNERS_UNREAD="$TP_OWNERS_UNREAD"$'\n'
+  fi
+  for NS in $TP_D_NAMESPACES; do
     [ -z "$NS" ] && continue
     OWNERS=$(tp_operator_owners "$NS" | awk -v ns="$NS" -F'\t' \
              '{printf "%s\t%s\t%s\t%s\n", ns, $1, $2, $3}')
@@ -2096,10 +3745,10 @@ if $HAVE_JQ; then
   done
   OURS=$(echo "$FOUND" | awk -F'\t' '$4 == "ours"' | sort -u)
   THEIRS=$(echo "$FOUND" | grep -v '^$' | awk -F'\t' '$4 != "ours"' | sort -u)
-  # AND CAN WE STOP IT. Naming the operator is half the question, and it is
+  # AND CAN IT BE STOPPED. Naming the operator is half the question, and it is
   # the half that reads as the whole one. "There is a CrdbCluster here" and
-  # "we can take this application down cleanly" are different sentences, and
-  # the report only ever printed the first: on a lab cluster, `CrdbCluster/shop-crdb`
+  # "this application can be taken down cleanly" are different sentences, and
+  # the report only ever printed the first: a `CrdbCluster`
   # was listed as KNOWN, and CockroachDB's CRD declares `minimum: 3`, so there
   # is no patch that stops it at all. A migration of that namespace ended
   # `could-not-stop` with `copied=0` nine minutes in.
@@ -2114,10 +3763,11 @@ if $HAVE_JQ; then
   # and not proof — an operator can serve a namespace it has no custom
   # resource in — but where it is above zero, holding the controller down
   # suspends reconciliation for somebody who was never asked.
-  TP_OPERATORS_TSV=$(echo "$THEIRS" | while IFS=$'\t' read -r NS KIND NAME HOW; do
+  TP_OPERATORS_TSV=$(echo "$THEIRS" | awk -F'\t' 'BEGIN { OFS = "\t" }
+      NF { line[++n] = $0; kind[n] = $2; if (!(($2, $1) in seen)) { seen[$2, $1] = 1; spaces[$2]++ } }
+      END { for (i = 1; i <= n; i++) print line[i], spaces[kind[i]] - 1 }' \
+    | while IFS=$'\t' read -r NS KIND NAME HOW OTHER_N; do
     [ -n "$KIND" ] || continue
-    OTHER_N=$(echo "$THEIRS" | awk -F'\t' -v k="$KIND" -v ns="$NS" \
-              '$2 == k && $1 != ns {print $1}' | sort -u | grep -c . || true)
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$NS" "$KIND" "$NAME" "$HOW" \
       "$(tp_stop_strategy "$KIND" "${OTHER_N:-0}")" "${OTHER_N:-0}"
   done)
@@ -2127,8 +3777,11 @@ if $HAVE_JQ; then
     printf '%s' "$TP_OWNERS_UNREAD"
     echo
   fi
-  if [ -z "$THEIRS" ] && [ -n "$TP_OWNERS_UNREAD" ]; then
-    echo "   no operator was found in the namespaces that could be read."
+  if [ -n "${TP_NS_UNREAD:-}" ]; then
+    echo "   unknown: which workloads hold a claim, what owns them and how each has to be"
+    echo "   stopped, because the claim list could not be read ($TP_NS_UNREAD)."
+  elif [ -z "$THEIRS" ] && [ -n "$TP_OWNERS_UNREAD" ]; then
+    echo "   unknown: whether the namespaces that could not be read hold an operator. The others have none."
   elif [ -z "$THEIRS" ]; then
     echo "   none — every workload holding a claim is a plain Deployment,"
     echo "   StatefulSet or DaemonSet, so stopping is a scale to zero."
@@ -2136,26 +3789,25 @@ if $HAVE_JQ; then
     echo "$TP_OPERATORS_TSV" | while IFS=$'\t' read -r NS KIND NAME HOW STRAT OTHER_N; do
       [ -n "$KIND" ] || continue
       if echo "$KIND" | grep -qE "^($TP_KNOWN_OPERATORS)$"; then
-        printf '   %-14s %s/%s   KNOWN — we have a tested stop for this kind\n' "$NS" "$KIND" "$NAME"
+        printf '   %-14s %s/%s   KNOWN — this kind has a tested stop\n' "$NS" "$KIND" "$NAME"
       elif echo "$KIND" | grep -qE "^($TP_REGISTRY_OPERATORS)$"; then
         # THREE ANSWERS, and this used to print two. The product's registry
-        # knows far more kinds than the lab has installed and run, and a kind
-        # the registry knows was called "not in our catalogue" on the line
+        # knows far more kinds than have been installed and run, and a kind
+        # the registry knows was called "not in the catalogue" on the line
         # above its own stop recipe.
-        printf '   %-14s %s/%s   IN OUR REGISTRY — not one we have run in our own lab\n' "$NS" "$KIND" "$NAME"
+        printf '   %-14s %s/%s   IN THE PRODUCT REGISTRY — its stop is not confirmed\n' "$NS" "$KIND" "$NAME"
         echo "                  The product knows this kind and how to stop it, but that"
-        echo "                  stop has not been confirmed on a cluster of ours. Validate"
-        echo "                  it against their cluster before the window:"
-        echo "                  tp compat validate-operator-scaling.sh"
+        echo "                  stop has not been confirmed on a running cluster."
+        echo "                  Confirm it on their cluster before the window."
       else
-        printf '   %-14s %s/%s   *** NOT IN OUR CATALOGUE ***\n' "$NS" "$KIND" "$NAME"
-        echo "                  Validate the stop against their cluster before"
-        echo "                  the window: tp compat validate-operator-scaling.sh"
+        printf '   %-14s %s/%s   *** NOT IN THE PRODUCT CATALOGUE ***\n' "$NS" "$KIND" "$NAME"
+        echo "                  The stop has not been studied for this kind."
+        echo "                  Check it on their cluster before the window."
       fi
       # THE TWO REASONS ARE NOT THE SAME SENTENCE, and the report used to be
       # able to say only one of them. "Its CRD forbids zero" is a fact about
       # the operator, checkable, and nothing will ever change it. "Nobody has
-      # studied this kind" is a fact about US, and the answer to it is an
+      # studied this kind" is a fact about the product, and the answer to it is an
       # afternoon's work before the window rather than a different procedure
       # for ever. They end in the same place — hold the controller, scale the
       # workload — and a customer is owed the distinction.
@@ -2191,7 +3843,7 @@ if $HAVE_JQ; then
           echo "                  operator's own namespace — and where it cannot"
           echo "                  be arranged the copy runs HOT."
           if [ "$STRAT" = "needs-agreement" ]; then
-            echo "                  *** AND IT IS NOT OURS TO HOLD ***"
+            echo "                  *** AND IT CANNOT BE HELD FROM HERE ***"
             printf '                  This kind also appears in %s other namespace(s).\n' "$OTHER_N"
             echo "                  Holding the controller suspends reconciliation"
             echo "                  there for the length of the window: their pods"
@@ -2225,8 +3877,8 @@ if $HAVE_JQ; then
   [ -n "$OURS" ] && {
     echo
     echo "   (Trident Port's own TridentPort resource is installed here and is"
-    echo "    not listed above. It is ours, it holds none of their workloads,"
-    echo "    and listing it asks them to validate a stop for us.)"
+    echo "    not listed above. It belongs to the product, holds no other workload,"
+    echo "    and listing it would ask for its stop to be validated.)"
   }
 fi
 
@@ -2239,7 +3891,7 @@ if tp_read "the namespace list (PodSecurity labels)" "$TP_RD/tp-psa.$TP_RUN" $K 
 fi
 rm -f "$TP_RD/tp-psa.$TP_RUN"
 
-if [ "$K" = "oc" ]; then
+if [ "${TP_CLI:-$K}" = "oc" ]; then
   echo
   echo "-- OpenShift SCC (per namespace, for the default ServiceAccount) --"
   for NS in $NAMESPACES; do
@@ -2251,7 +3903,9 @@ if [ "$K" = "oc" ]; then
   echo "   forbids that and the pod is NEVER CREATED. Fix with anyuid, not"
   echo "   privileged: the copy needs to BE root, not to escape the container."
   echo "   Block<->Filesystem conversions need SYS_ADMIN as well, which anyuid"
-  echo "   does NOT grant — that is what trident-port-nfs-import is for."
+  echo "   does NOT grant — that is what trident-port-nfs-import is for. Trident"
+  echo "   Port binds it itself when its chart installed it and"
+  echo "   openshift.copyNfsScc.useForAllCopies is on. Otherwise bind it by hand."
 fi
 
 # ============================================================================
@@ -2262,8 +3916,39 @@ $HAVE_JQ && tp_read "the claim list (cluster-wide totals)" "$TP_PVC_ALL" $K get 
 if $HAVE_JQ && ! $TP_PVC_ALL_OK; then
   echo "   The totals below were not computed. A total of 0 would be a statement about the cluster, and this is not one."
 elif $HAVE_JQ; then
+  # Copies left by this product or by a backup tool, that nothing uses, are
+  # not data to migrate: they are counted apart. A claim that a pod, a
+  # template or a virtual machine names is live data whatever its labels say.
+  TP_REFS="$TP_RD/tp-refs.$TP_RUN"; TP_REFS_OK=true
+  : > "$TP_REFS"
+  if tp_read "the claim names used by pods and workloads" "$TP_RD/tp-ref1.$TP_RUN" $K get pods,deploy,sts -A -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.spec.volumes[*].persistentVolumeClaim.claimName}{" "}{.spec.template.spec.volumes[*].persistentVolumeClaim.claimName}{"\n"}{end}'; then
+    cat "$TP_RD/tp-ref1.$TP_RUN" >> "$TP_REFS"
+  else TP_REFS_OK=false; fi
+  TP_RD_QUIET=1 tp_read "the claim names used by virtual machines" "$TP_RD/tp-ref2.$TP_RUN" $K get vm,vmi -A -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.spec.template.spec.volumes[*].persistentVolumeClaim.claimName}{" "}{.spec.template.spec.volumes[*].dataVolume.name}{" "}{.spec.volumes[*].persistentVolumeClaim.claimName}{" "}{.spec.volumes[*].dataVolume.name}{"\n"}{end}'
+  [ $? -eq 1 ] && TP_REFS_OK=false
+  cat "$TP_RD/tp-ref2.$TP_RUN" >> "$TP_REFS" 2>/dev/null
+  TP_REFS_JSON=$(jq -Rn '[inputs | split(" ") | map(select(. != "")) | select(length > 1) | .[0] as $n | .[1:][] | "\($n)/\(.)"] | unique' < "$TP_REFS" 2>/dev/null)
+  [ -n "$TP_REFS_JSON" ] || TP_REFS_JSON='[]'
+  $TP_REFS_OK || echo "   unknown: which claims are in use, so copies of earlier runs stay inside the totals."
+  jq --argjson refs "$TP_REFS_JSON" --argjson ok "$TP_REFS_OK" --arg suffix "${DEST_SUFFIX:--tp-dest}" '
+    .items |= map(
+      . as $c | "\($c.metadata.namespace)/\($c.metadata.name)" as $k
+      | .tpCopy = ($ok and (($refs | index($k)) == null) and
+          ((($c.metadata.labels // {})["trident-port.io/role"] == "destination")
+           or ($c.metadata.name | endswith($suffix))
+           or ($c.metadata.name | test("-tp-back(-[0-9a-z]+)?$"))
+           or (($c.metadata.labels // {})["app.kubernetes.io/created-by"] == "volsync")
+           or ([($c.metadata.ownerReferences // [])[] | .kind] | any(. == "ReplicationSource" or . == "ReplicationDestination" or . == "DataUpload" or . == "DataDownload")))))' \
+    "$TP_PVC_ALL" > "$TP_PVC_ALL.marked" 2>/dev/null && mv "$TP_PVC_ALL.marked" "$TP_PVC_ALL"
+  # This product's own claim, by its Helm release and its chart or name label.
+  jq '.items |= map(. as $c | (($c.metadata.labels // {})) as $l
+      | .tpOwn = ((($l["app.kubernetes.io/name"] == "trident-port") or (($l["helm.sh/chart"] // "") | test("^trident-port-[0-9]")))
+          and (($l["app.kubernetes.io/managed-by"] == "Helm") or (($c.metadata.annotations // {})["meta.helm.sh/release-name"] != null))
+          and ($l["trident-port.io/role"] == null)))' "$TP_PVC_ALL" > "$TP_PVC_ALL.own" 2>/dev/null && mv "$TP_PVC_ALL.own" "$TP_PVC_ALL"
   jq -r '
-    [.items[]? | {
+    ([.items[]? | select(.tpCopy == true)] | length) as $copies
+    | ([.items[]? | select(.tpOwn == true)] | length) as $own
+    | [.items[]? | select(.tpCopy != true and .tpOwn != true) | {
        sc: (.spec.storageClassName // "-"),
        mode: (.spec.volumeMode // "Filesystem"),
        rwx: (((.spec.accessModes // []) | index("ReadWriteMany")) != null),
@@ -2280,6 +3965,8 @@ elif $HAVE_JQ; then
     | ($all | map(select(.bound))) as $real
     | ($all | map(select(.bound | not))) as $unbound
     | "   claims                \($all | length)"
+    , (if $own > 0 then "   Trident Port itself: \($own) claim(s), not migrated and NOT counted here" else empty end)
+    , (if $copies > 0 then "   copies of this product or of backup tools: \($copies) claim(s), listed apart and NOT counted here" else empty end)
     , "   of those, BOUND       \($real | length)   <- only these can migrate"
       + (if ($unbound | length) > 0
          then "\n   NEVER BOUND           \($unbound | length)   *** no PV, no data, nothing to copy ***"
@@ -2287,7 +3974,8 @@ elif $HAVE_JQ; then
     , "   total provisioned     \(($real | map(.bytes) | add // 0) / 1073741824 | floor) GiB   (bound only)"
     , "   largest single claim  \(($real | map(.bytes) | max // 0) / 1073741824 | floor) GiB"
     , "   raw block claims      \($real | map(select(.mode == "Block")) | length)   (dd over the whole device)"
-    , "   RWX claims            \($real | map(select(.rwx)) | length)   (needs a NAS destination)"
+    , "   RWX Filesystem claims \($real | map(select(.rwx and .mode != "Block")) | length)   (needs a NAS destination)"
+    , "   RWX Block claims      \($real | map(select(.rwx and .mode == "Block")) | length)   (needs a SAN destination)"
     , ""
     , "   by source StorageClass:"
     , ($all | group_by(.sc)[] |
@@ -2317,7 +4005,7 @@ fi
 TP_BOUND_BYTES=0
 if $HAVE_JQ && $TP_PVC_ALL_OK; then
   TP_BOUND_BYTES=$(jq -r '
-    [.items[]? | select(.status.phase == "Bound")
+    [.items[]? | select(.status.phase == "Bound" and .tpCopy != true and .tpOwn != true)
      | ((.status.capacity.storage // "0")
         | capture("(?<n>[0-9.]+)(?<u>[A-Za-z]*)")
         | (.n | tonumber) * (
@@ -2330,8 +4018,9 @@ if $HAVE_JQ && $TP_PVC_ALL_OK; then
 fi
 
 echo
-echo "   WHAT THIS DECIDES ABOUT THE DESTINATION WE BUILD:"
-echo "     any RWX claim      -> a NAS backend is required; SAN cannot serve it"
+echo "   WHAT THIS DECIDES ABOUT THE DESTINATION:"
+echo "     RWX Filesystem     -> a NAS backend"
+echo "     RWX Block          -> a SAN backend: a raw device shared by nodes (VM disks)"
 echo "     any Block claim    -> a SAN backend, or the shape changes on arrival"
 echo "     total provisioned  -> the aggregate has to hold it, plus snapshot"
 echo "                           reserve if SnapMirror is used"
@@ -2428,7 +4117,7 @@ for v in items:
     # For ontap-nas and ontap-san the internalName IS the FlexVol, so those
     # claims genuinely move alone. For the ECONOMY drivers it is the qtree
     # or LUN name and the containing FlexVol is recorded NOWHERE in
-    # Kubernetes -- checked on a live cluster, 18-aug-2026: a qtree volume
+    # Kubernetes: a qtree volume
     # carries internalName=sm_pvc_045... and accessInformation.nfsPath
     # =/sm_pvc_045..., and no field anywhere names the volume it sits in.
     #
@@ -2500,7 +4189,7 @@ if [ -n "$ONTAP_BASE" ] && [ -n "${ONTAP_PASS:-}" ]; then
   BODY=${PROBE%$'\n'*}
   if [ "$CODE" != "200" ]; then
     # THREE DIFFERENT ANSWERS, and this printed the same paragraph for all
-    # of them. Measured on a lab cluster on 18-aug-2026: a placeholder password
+    # of them. For example, a placeholder password
     # left in the command produced a clean HTTP 401 — the array answered
     # perfectly well and said "User is not authorized" — and this said
     # "THE ARRAY DID NOT ANSWER" and advised setting up a tunnel. Wrong
@@ -2526,7 +4215,7 @@ if [ -n "$ONTAP_BASE" ] && [ -n "${ONTAP_PASS:-}" ]; then
         echo "   This is not a finding about the array. The usual cause is that"
         echo "   the management LIF is reachable from the cluster and not from"
         echo "   here — through a tunnel, set ONTAP_API_BASE to the local end:"
-        echo "     ONTAP_API_BASE=https://127.0.0.1:9443/api ./tp-pre.sh"
+        echo "     ONTAP_API_BASE=https://127.0.0.1:9443/api bash tp-pre.sh"
         ;;
       *)
         echo "   THE ARRAY ANSWERED WITH AN ERROR — this section was NOT collected."
@@ -2541,10 +4230,10 @@ if [ -n "$ONTAP_BASE" ] && [ -n "${ONTAP_PASS:-}" ]; then
     esac
   else
   echo "-- Cluster --"
-  echo "$BODY" | { $HAVE_JQ && jq -r '"   \(.name)   \(.version.full // "?")"' || sed 's/^/   /'; } 2>/dev/null
+  printf '%s' "$BODY" | tp_only cluster
   echo "-- Aggregates and free space (the destination has to fit) --"
   curl -sk --max-time 20 $AUTH "$ONTAP_BASE/storage/aggregates?fields=name,space.block_storage.available,space.block_storage.size" 2>/dev/null \
-    | { $HAVE_JQ && jq -r '.records[]? | "   \(.name)  free=\((.space.block_storage.available // 0)/1073741824|floor) GiB  of \((.space.block_storage.size // 0)/1073741824|floor) GiB"' || cat; } 2>/dev/null
+    | tp_only aggregates 2>/dev/null
   # THE QUESTION. Section E counts what is provisioned; the lines above
   # count what the destination has. Printing both and comparing neither is
   # how an estate that does not fit gets proposed with a straight face.
@@ -2557,7 +4246,7 @@ if [ -n "$ONTAP_BASE" ] && [ -n "${ONTAP_PASS:-}" ]; then
 
     # Used, not provisioned. Thin provisioning is the norm and the two
     # differ by an order of magnitude; quoting provisioned as if it had to
-    # be moved overstates every window we would ever give them.
+    # be moved overstates every window it is used for.
     SRC_USED=$(curl -sk --max-time 40 $AUTH \
       "$ONTAP_BASE/storage/volumes?fields=name,space.used&max_records=8000" 2>/dev/null \
       | jq -r '[.records[]? | select((.name // "") | test("pvc[_-]"))
@@ -2583,14 +4272,14 @@ if [ -n "$ONTAP_BASE" ] && [ -n "${ONTAP_PASS:-}" ]; then
       echo "     differ by an order of magnitude, and only the used bytes"
       echo "     have to move."
       # An empty estate fits anywhere. Saying "it fits" without saying that
-      # is how a lab result gets quoted about production.
+      # is how an empty estate gets quoted about a full one.
       if [ "$((SRC_USED * 100))" -lt "$TP_BOUND_BYTES" ]; then
         echo
         echo "   *** THE SOURCE IS ESSENTIALLY EMPTY ***"
         echo "     Under 1% of what is provisioned has been written. Any"
         echo "     answer below about whether it fits is true and proves"
         echo "     nothing: there is nothing to move yet. Expect this on a"
-        echo "     lab. On a customer's estate it means the claims were"
+        echo "     new cluster. On one in use it means the claims were"
         echo "     provisioned and never used, which is its own finding."
       fi
     else
@@ -2600,7 +4289,7 @@ if [ -n "$ONTAP_BASE" ] && [ -n "${ONTAP_PASS:-}" ]; then
       echo "     promising anything: provisioned is not what has to move."
     fi
     echo
-    tp_fit_verdict "$TP_BOUND_BYTES" "$AGG_FREE" "$SRC_USED"
+    tp_fit_verdict "$TP_BOUND_BYTES" "$AGG_FREE"
     echo "   Snapshot reserve and SnapMirror overhead are ON TOP of this."
   else
     echo "   NOT COMPUTED — needs jq and a claim total from section E."
@@ -2608,18 +4297,18 @@ if [ -n "$ONTAP_BASE" ] && [ -n "${ONTAP_PASS:-}" ]; then
 
   echo "-- SVMs and the protocols they actually serve --"
   curl -sk --max-time 20 $AUTH "$ONTAP_BASE/svm/svms?fields=name,state,nfs.enabled,iscsi.enabled" 2>/dev/null \
-    | { $HAVE_JQ && jq -r '.records[]? | "   \(.name)  \(.state)  nfs=\(.nfs.enabled // false)  iscsi=\(.iscsi.enabled // false)"' || cat; } 2>/dev/null
+    | tp_only svms 2>/dev/null
   echo "   nfs.enabled creates the protocol; it does NOT start the service."
   echo "-- Licences --"
   for L in snapmirror flexclone nfs iscsi; do
     printf '   %-11s ' "$L"
     curl -sk --max-time 15 $AUTH "$ONTAP_BASE/cluster/licensing/licenses?name=$L" 2>/dev/null \
-      | { $HAVE_JQ && jq -r '.num_records // 0 | if . > 0 then "present" else "ABSENT" end' || cat; } 2>/dev/null
+      | tp_only license 2>/dev/null
     echo
   done
   echo "-- SVM peering (for SnapMirror) --"
   curl -sk --max-time 20 $AUTH "$ONTAP_BASE/svm/peers?fields=svm.name,peer.svm.name,state" 2>/dev/null \
-    | { $HAVE_JQ && jq -r '(.records // []) | if length == 0 then "   none — SnapMirror needs a peer relationship first" else .[] | "   \(.svm.name) -> \(.peer.svm.name)  \(.state)" end' || cat; } 2>/dev/null
+    | tp_only peers 2>/dev/null
   echo "   'peered', not 'pending'. A pending peer looks exactly like one that"
   echo "   worked until the first relationship is created."
   fi
@@ -2642,7 +4331,7 @@ else
   echo "     4. Whether the SVMs are peered, and in which direction."
   echo
   echo "   Ask whoever has the array for those four, or re-run with:"
-  echo "     ONTAP_MGMT_LIF=<lif> ONTAP_USER=admin ./tp-pre.sh   (asks for the password)"
+  echo "     ONTAP_MGMT_LIF=<lif> ONTAP_USER=admin bash tp-pre.sh   (asks for the password)"
   echo "   (through a tunnel: ONTAP_API_BASE=https://127.0.0.1:9443/api)"
 fi
 
@@ -2788,9 +4477,9 @@ else
   TP_NFS_WHY=""
   if [ -n "$TP_NFS_DIR" ] \
      && { TP_RD_QUIET=1 tp_read "the PersistentVolume list (NFS servers)" "$TP_NFS_DIR/pv" $K get pv -o json \
-          || { TP_NFS_WHY=$(tail -n 1 "$TP_UNREAD_LOG" | cut -f2); false; }; } \
+          || { TP_NFS_WHY=$TP_WHY; false; }; } \
      && { TP_RD_QUIET=1 tp_read "the StorageClass list (NFS servers)" "$TP_NFS_DIR/sc" $K get sc -o json \
-          || { TP_NFS_WHY=$(tail -n 1 "$TP_UNREAD_LOG" | cut -f2); false; }; }; then
+          || { TP_NFS_WHY=$TP_WHY; false; }; }; then
     TP_NFS_OK=1
     TP_NFS_ROWS=$(jq -r --slurpfile sc "$TP_NFS_DIR/sc" '
       ($sc[0].items // []) as $scs
@@ -2801,7 +4490,7 @@ else
             then {server: .spec.csi.volumeAttributes.server,
                   path: (.spec.csi.volumeAttributes.share // "-")}
           else empty end;
-        def pin: [ .[]? | select(test("^(nfs)?vers=")) ];
+        def pin: [ .[]? | split(",")[] | gsub("^ +| +$"; "") | select(test("^(nfs)?vers=[0-9.]+$")) ];
         [ .items[]? | select(.status.phase == "Bound") | . as $pv | nfsinfo as $n
           | {server: $n.server, path: $n.path,
              ns: ($pv.spec.claimRef.namespace // "-"),
@@ -2994,13 +4683,13 @@ sec "G. THE APPLICATIONS, AND WHETHER THE VOLUME HOLDS THEIR DATA"
 # WHY THIS SECTION EXISTS, AND WHY IT IS IN THE PRE-ASSESSMENT AND NOT IN THE
 # MIGRATION.
 #
-# Measured on a lab cluster, 19-aug-2026. A Redis configured with
+# A Redis configured with
 # `--save "" --appendonly no` held 5000 keys and its volume held no files at
 # all. `tp auto` copied it, validated it, cut it over, called the two trees
 # `identical` and exited 0: `copied 1 · validated 1 · cut over 1`. Afterwards
 # `DBSIZE` was 0.
 #
-# Nothing in the product could have caught that. Every check we have compares
+# Nothing in the product could have caught that. Every check compares
 # the source with the destination, and an empty source matches an empty
 # destination perfectly. The only place the question can be asked is BEFORE
 # anything is planned, from outside the container, which is here.
@@ -3059,12 +4748,25 @@ if TP_RD_QUIET=1 tp_read "the pod list (cluster-wide, for the nodes worth asking
   TP_PODS_JSON=$(cat "$TP_RD/tp-podsall.$TP_RUN")
 else
   TP_PODS_JSON_OK=false
-  echo "   unknown: the pod list could not be read ($(tail -n 1 "$TP_UNREAD_LOG" | cut -f2)), so no node was chosen for the kubelet statistics."
+  echo "   unknown: the pod list could not be read ($TP_WHY), so no node was chosen for the kubelet statistics."
 fi
 rm -f "$TP_RD/tp-podsall.$TP_RUN"
 TP_STAT_NODES=""
 TP_STAT_NODES_ALL=0
-if $HAVE_JQ; then
+TP_STAT_PICKED=false
+if [ -n "${TP_NS_FILE:-}" ] && [ -n "$TP_PODS_JSON" ]; then
+  # The nodes with most mounted claims first, up to the cap of the run, read a
+  # pod at a time: jq over every pod of a large cluster took 430 MiB.
+  _cap=100; ${TP_ALL_NODES:-false} && _cap=0
+  printf '%s\n' "$TP_PODS_JSON" > "$TP_RD/tp-statpods.$TP_RUN"
+  if TP_STAT_PICK=$(python3 -I "${TP_NS_FILE:-}" stats-nodes "$TP_RD/tp-statpods.$TP_RUN" "$_cap"); then
+    TP_STAT_NODES_ALL=$(printf '%s\n' "$TP_STAT_PICK" | head -1 | cut -d' ' -f2)
+    TP_STAT_NODES=$(printf '%s\n' "$TP_STAT_PICK" | tail -n +2)
+    TP_STAT_PICKED=true
+  fi
+  rm -f "$TP_RD/tp-statpods.$TP_RUN"
+fi
+if ! $TP_STAT_PICKED && $HAVE_JQ; then
   TP_STAT_NODES_ALL=$(printf '%s' "$TP_PODS_JSON" | jq -r '
     .items[]?
     | select([(.spec.volumes // [])[] | select(.persistentVolumeClaim)] | length > 0)
@@ -3072,11 +4774,9 @@ if $HAVE_JQ; then
   TP_STAT_NODES=$(printf '%s' "$TP_PODS_JSON" | jq -r '
     .items[]?
     | select([(.spec.volumes // [])[] | select(.persistentVolumeClaim)] | length > 0)
-    | .spec.nodeName // empty' 2>/dev/null | sort -u | head -60)
+    | .spec.nodeName // empty' 2>/dev/null | sort -u | head -100)
 fi
 
-# The array half, on the same terms as section F: only if the credentials are
-# already in the environment, or asked for once in section F.
 TP_ONTAP_AUTH=""
 if [ -n "${ONTAP_BASE:-}" ] && [ -n "${ONTAP_PASS:-}" ]; then
   TP_ONTAP_AUTH="-u ${ONTAP_USER:-admin}:${ONTAP_PASS}"
@@ -3090,19 +4790,19 @@ tp_ontap_volumes() {
 # `2>/dev/null`, and NOT `2>&1 | head -1` the way the volumesnapshot line
 # above can afford to. nodes/proxy is cluster-scoped, so kubectl prints
 # "Warning: resource 'nodes' is not namespace scoped" to stderr FIRST — and
-# with stderr folded in, `head -1` reports the warning as the answer. Run
-# here against a live cluster, the report read
+# with stderr folded in, `head -1` reports the warning as the answer. The
+# report then read
 #   may read the kubelet's own volume statistics: Warning: resource ...
 # which is neither yes nor no.
 echo -n "   may read the kubelet's own volume statistics: "
-tp_can_i "the permission to read nodes/proxy" get nodes/proxy
+tp_can_i "the permission to read nodes/proxy" get nodes --subresource=proxy
 echo "   That read is what gives a used size per claim without entering any"
 echo "   container. If it says no, the used sizes below come from the array or"
 echo "   not at all — and 'not at all' is printed as CANNOT SAY, never as 0."
-if [ "${TP_STAT_NODES_ALL:-0}" -gt 60 ] 2>/dev/null; then
-  echo "   NOTE: $TP_STAT_NODES_ALL nodes hold a claim and only the first 60"
-  echo "   were asked. Claims on the rest are simply unmeasured, and appear"
-  echo "   below as such."
+if [ "${TP_STAT_NODES_ALL:-0}" -gt 100 ] 2>/dev/null && ! ${TP_ALL_NODES:-false}; then
+  echo "   NOTE: $TP_STAT_NODES_ALL nodes mount a claim and only 100 were asked, those"
+  echo "   with most claims. Claims on the rest are unmeasured and appear below as such."
+  echo "   --all-nodes asks every one."
 fi
 if [ -n "$TP_HOOK_RESOURCES" ]; then
   echo "   execution hook resources on this cluster: $(echo "$TP_HOOK_RESOURCES" | tr '\n' ' ')"
@@ -3163,6 +4863,8 @@ def blobs():
 
 
 RAW = blobs()
+# The pod list was refused: nothing below may conclude anything from no pod.
+PODS_UNREAD = "pods-unread" in RAW
 
 
 def texts(label):
@@ -3216,7 +4918,7 @@ def quantity_bytes(text):
     """A Kubernetes quantity — 200Mi, 1Gi, 500M — in bytes, or None.
 
     Needed to answer a question the kubelet's own numbers raise: is the
-    figure it just gave us even ABOUT this claim?
+    figure it just gave even ABOUT this claim?
     """
     match = re.match(r"^\s*([0-9.]+)\s*([A-Za-z]*)\s*$", text or "")
     if not match:
@@ -3288,7 +4990,7 @@ def persistence_switched_off(container):
     """(rdb_off, aof_off, said_anything) from a container's own arguments.
 
     ONLY the command and the arguments. Environment variable VALUES are not
-    read anywhere in this script — one of them is a password often enough
+    read here, and written nowhere — one of them is a password often enough
     that the rule is worth more than the extra coverage — and the
     configuration file inside the image cannot be read without entering the
     container, which is the line this whole section is written not to cross.
@@ -3442,15 +5144,18 @@ def report():
         print("   an engine runs here and NONE of them holds a claim. Every one")
         print("   of them is listed below, and storage migration moves nothing")
         print("   of theirs.")
+    elif not rows and PODS_UNREAD:
+        print("   unknown: the pods could not be read, so no engine was looked for in them.")
     elif not rows:
         print("   none recognised. That is a real answer only if the engines here")
-        print("   are ones we know: this matches on the container image and on the")
+        print("   are ones it knows: this matches on the container image and on the")
         print("   custom resource, so an in-house image serving an in-house")
         print("   database is invisible to it. Ask what each namespace runs.")
     else:
+        half_ = " (unknown: pods or owners not read)" if one("pods-unread") or one("owners-unread") else ""
         for namespace, pod, name, claim, evidence, hours, _engine in sorted(rows):
-            print("   %-38s %-13s %-24s %s"
-                  % (namespace + "/" + pod, name, claim, evidence))
+            print("   %-38s %-13s %-24s %s%s"
+                  % (namespace + "/" + pod, name, claim, evidence, half_))
         print()
         print("   What NetApp's own published execution hook does to each of these")
         print("   BEFORE a snapshot is taken (github.com/NetApp/Verda) — which is")
@@ -3460,12 +5165,16 @@ def report():
             print("     %s" % name)
             print("       %s" % found_engines[name]["hook"])
         print()
-        print("   OUR COPY RUNS NO HOOKS. Where the application is STOPPED first")
+        print("   THE COPY RUNS NO HOOKS. Where the application is STOPPED first")
         print("   this mostly does not matter: every engine above flushes on a")
         print("   clean shutdown. Where it cannot be stopped — see the operators")
         print("   that refuse zero, at the end of this section — the copy is taken")
         print("   from a live engine, and each line above is what would be missing")
         print("   from it.")
+
+    if PODS_UNREAD:
+        print("   unknown: the pods could not be read, so engines with no claim and engines")
+        print("   that keep their data in memory were not looked for.")
 
     if engine_pods_without_a_claim:
         print()
@@ -3483,11 +5192,10 @@ def report():
         print("     persistence is configured. `--save \"\" --appendonly no` is a")
         print("     legitimate and common configuration, and under it the volume")
         print("     is EMPTY: a copy of it is faithful and worthless.")
-        print("     Measured on our own lab, 19-aug-2026: 5000 keys in memory,")
-        print("     0 files on the volume, and the migration reported")
-        print("     copied 1 / validated 1 / cut over 1 and exited 0. Afterwards")
-        print("     DBSIZE was 0. No check we have could have caught it — they all")
-        print("     compare the source with the destination, and both were empty.")
+        print("     For example: a cache with 5000 keys in memory,")
+        print("     0 files on the volume. A copy of it reports success and the")
+        print("     application starts with 0 keys: comparing the source with the")
+        print("     destination cannot catch it, both are empty.")
         for pod, engine in sorted(memory_first_here,
                                   key=lambda item: (item[0]["ns"], item[0]["name"])):
             verdicts = [persistence_switched_off(container)
@@ -3507,7 +5215,7 @@ def report():
                 print("     %s" % where)
                 print("       its arguments switch snapshotting off and say nothing")
                 print("       about the append-only file. If that is off too — it is")
-                print("       in a config file we do not read — the volume is empty.")
+                print("       in a config file that is not read — the volume is empty.")
             elif spoke:
                 print("     %s   persistence is configured in its arguments" % where)
             else:
@@ -3517,15 +5225,16 @@ def report():
                 print("       means entering the container. ASK, or look at the")
                 print("       used size below.")
 
+    blind_ = " (unknown: pods or owners not read)" if one("pods-unread") or one("owners-unread") else ""
     # Operator kinds that are stateful and that no published hook covers. Naming
-    # them is the honest half of the section: we know something is there and we
+    # them is the honest half of the section: something is known to be there and
     # have no statement about what it keeps off the volume.
     unclassified = sorted(set(operator["kind"] for operator in OPERATORS
                               if operator["kind"] not in ENGINE_BY_KIND))
     if unclassified:
         print()
         print("   Operators here that no published hook covers: %s"
-              % ", ".join(unclassified))
+              % ", ".join(unclassified) + blind_)
         print("     Not a problem and not an all-clear. It means nobody has")
         print("     published what these need before a copy, so ask their owner")
         print("     the same question: is all of the data on the volume?")
@@ -3538,8 +5247,8 @@ def report():
     # statfs says, and inodesUsed is the sharper of the two — a filesystem with
     # two inodes in it has a root directory and a lost+found and NO FILES.
     #
-    # AND IT IS NOT ALWAYS ABOUT THE CLAIM. Measured on a live cluster here,
-    # 20-aug-2026, on the csi-hostpath driver:
+    # AND IT IS NOT ALWAYS ABOUT THE CLAIM. On the csi-hostpath driver, for
+    # example:
     #
     #   tpr-empty/data     asked 200Mi   kubelet says 115.4 GiB, 56.6 GiB used
     #   tpr-writer/data    asked 200Mi   kubelet says 115.4 GiB, 56.6 GiB used
@@ -3652,9 +5361,14 @@ def report():
         if claim != "-":
             engine_claims[(namespace, claim)] = name
 
-    loud, quiet, block_claims = [], [], []
+    loud, quiet, block_claims, mode_unknown = [], [], [], []
     for key, measure in sorted(USED.items()):
-        claim = CLAIMS.get(key) or {}
+        claim = CLAIMS.get(key)
+        if claim is None:
+            # Whether it is a block volume is on the claim. A block volume has
+            # no files and no kubelet figure, so nothing is said about this one.
+            mode_unknown.append(key)
+            continue
         if claim.get("mode") == "Block":
             # A raw device has no filesystem to be empty. Whatever it holds is
             # copied byte for byte, and asking how much of it is used is a
@@ -3676,6 +5390,9 @@ def report():
         else:
             quiet.append((call, line, human_age(hours)))
 
+    if mode_unknown:
+        print("   unknown: %d volume(s) whose claim could not be read. Whether they are block" % len(mode_unknown))
+        print("   volumes is unknown, so none of them is called empty.")
     if not USED:
         print("   CANNOT SAY — no used size was readable for any claim.")
         if untrusted:
@@ -3705,7 +5422,10 @@ def report():
                   % len(USED))
             print("   a data engine. So this checked nothing about the engines:")
             print("   do not read it as an all-clear about them.")
-        else:
+        elif PODS_UNREAD:
+            print("   unknown: the pods could not be read, so how long each volume has been")
+            print("   in use is not known and no engine volume is judged.")
+        elif not mode_unknown:
             print("   none of the %d engine volume(s) that could be measured is"
                   % len([key for key in engine_claims if key in USED]))
             print("   empty. Checked, not skipped — and it says nothing about")
@@ -3735,9 +5455,9 @@ def report():
         print("     hostPath, csi-hostpath — has no filesystem of its own, so")
         print("     statfs describes the NODE's disk and every claim on it")
         print("     reports the same number. An ontap-nas-economy qtree does")
-        print("     the same with the FlexVol it sits in. Measured here on a")
-        print("     live cluster: an empty 200Mi claim reported 56.6 GiB used")
-        print("     of 115.4 GiB, and so did every other claim on that node.")
+        print("     the same with the FlexVol it sits in. For example, an")
+        print("     empty 200Mi claim can report 56.6 GiB used")
+        print("     of 115.4 GiB, as every other claim on that node would.")
         print("     Reporting that would have said a volume was full BECAUSE")
         print("     it is empty. Their used size is unknown; ask the array, or")
         print("     ask them.")
@@ -3785,7 +5505,7 @@ def report():
         print("     Somebody has already decided that these applications cannot")
         print("     be snapshotted safely without being quiesced first. That")
         print("     decision was made about THEIR data by somebody who knows it.")
-        print("     Our copy runs none of these. Read the scripts before the")
+        print("     The copy runs none of these. Read the scripts before the")
         print("     window — they say exactly what each application needs — and")
         print("     for anything that cannot be stopped, that reading IS the")
         print("     migration plan for it.")
@@ -3816,106 +5536,127 @@ def report():
     print()
     print("-- fsGroup: only where this migration would change it --")
 
-    policies = {}
-    for driver in items("csidrivers"):
-        name = (driver.get("metadata") or {}).get("name") or ""
-        if name:
-            policies[name] = (driver.get("spec") or {}).get("fsGroupPolicy") \
-                or "unset (ReadWriteOnceWithFSType)"
-    provisioners = {}
-    for storageclass in items("storageclasses"):
-        name = (storageclass.get("metadata") or {}).get("name") or ""
-        if name:
-            provisioners[name] = storageclass.get("provisioner") or ""
-
-    DEST_DRIVER = "csi.trident.netapp.io"
-    said_something = False
-    in_use = sorted(set(claim["sc"] for claim in CLAIMS.values()
-                        if claim.get("phase") == "Bound" and claim.get("sc")))
-    if DEST_DRIVER in policies:
-        destination = policies[DEST_DRIVER]
-        for storageclass in in_use:
-            provisioner = provisioners.get(storageclass, "")
-            source = policies.get(provisioner)
-            if not provisioner or source is None or source == destination:
-                continue
-            said_something = True
-            print("   %s (%s) declares fsGroupPolicy %s and Trident declares %s."
-                  % (storageclass, provisioner, source, destination))
-            if source.startswith("None") or destination.startswith("None"):
-                print("     One of the two does NOT let the kubelet set group")
-                print("     ownership on mount. Whatever the copy wrote is final on")
-                print("     that side, and the application arrives at files owned")
-                print("     by a group it may not be in — it starts, and then")
-                print("     cannot read its own data.")
-            else:
-                print("     The two sides re-own the files under different rules.")
-                print("     Check one migrated claim's ownership before the wave,")
-                print("     not after it.")
+    # It concludes only from what it read: with any of these missing it says
+    # which, and nothing else.
+    blind = [what for what, failed in (
+        ("CSI drivers", "csidrivers" in UNREAD), ("StorageClasses", "storageclasses" in UNREAD),
+        ("namespaces", "namespaces" in UNREAD), ("pods", PODS_UNREAD), ("claims", "pvcs" in UNREAD)) if failed]
+    not_known = []
+    if blind:
+        print("   unknown: whether the fsGroup changes. Not read: %s." % ", ".join(blind))
     else:
-        print("   Trident's own CSIDriver is not on this cluster, so the")
-        print("   destination's fsGroupPolicy cannot be read yet. Compare it with")
-        print("   the source drivers in section B once the backend exists.")
-        said_something = True
+        policies = {}
+        for driver in items("csidrivers"):
+            name = (driver.get("metadata") or {}).get("name") or ""
+            if name:
+                policies[name] = (driver.get("spec") or {}).get("fsGroupPolicy") \
+                    or "unset (ReadWriteOnceWithFSType)"
+        provisioners = {}
+        for storageclass in items("storageclasses"):
+            name = (storageclass.get("metadata") or {}).get("name") or ""
+            if name:
+                provisioners[name] = storageclass.get("provisioner") or ""
 
-    # OpenShift allocates the GID range per namespace, and a pod that does not
-    # pin its own fsGroup is given one out of that range at admission. Moving the
-    # application to a claim used from another project therefore changes the
-    # group on its files. A pod that DOES pin one keeps it, so this stays quiet
-    # for those — which is most charts.
-    ranges = {}
-    for namespace in items("namespaces"):
-        meta = namespace.get("metadata") or {}
-        annotations = meta.get("annotations") or {}
-        text = annotations.get("openshift.io/sa.scc.supplemental-groups") \
-            or annotations.get("openshift.io/sa.scc.uid-range") or ""
-        match = re.match(r"^(\d+)[/-](\d+)$", text.split(",")[0].strip())
-        if match:
-            start, span = int(match.group(1)), int(match.group(2))
-            ranges[meta.get("name") or ""] = (start, start + span)
+        DEST_DRIVER = "csi.trident.netapp.io"
+        said_something = False
+        in_use = sorted(set(claim["sc"] for claim in CLAIMS.values()
+                            if claim.get("phase") == "Bound" and claim.get("sc")))
+        if DEST_DRIVER in policies:
+            destination = policies[DEST_DRIVER]
+            for storageclass in in_use:
+                provisioner = provisioners.get(storageclass, "")
+                source = policies.get(provisioner)
+                if not provisioner:
+                    not_known.append("%s (its provisioner is not known)" % storageclass)
+                    continue
+                if source is None:
+                    not_known.append("%s (%s has no CSIDriver object)" % (storageclass, provisioner))
+                    continue
+                if source == destination:
+                    continue
+                said_something = True
+                print("   %s (%s) declares fsGroupPolicy %s and Trident declares %s."
+                      % (storageclass, provisioner, source, destination))
+                if source.startswith("None") or destination.startswith("None"):
+                    print("     One of the two does NOT let the kubelet set group")
+                    print("     ownership on mount. Whatever the copy wrote is final on")
+                    print("     that side, and the application arrives at files owned")
+                    print("     by a group it may not be in — it starts, and then")
+                    print("     cannot read its own data.")
+                else:
+                    print("     The two sides re-own the files under different rules.")
+                    print("     Check one migrated claim's ownership before the wave,")
+                    print("     not after it.")
+        else:
+            print("   Trident's own CSIDriver is not on this cluster, so the")
+            print("   destination's fsGroupPolicy cannot be read yet. Compare it with")
+            print("   the source drivers in section B once the backend exists.")
+            said_something = True
 
-    namespace_derived = []
-    for pod in PODS:
-        if not pod["claims"] or pod["fsgroup"] is None:
-            continue
-        window = ranges.get(pod["ns"])
-        if not window:
-            continue
-        if window[0] <= int(pod["fsgroup"]) < window[1]:
-            namespace_derived.append((pod["ns"], pod["name"], pod["fsgroup"]))
-    if namespace_derived:
-        said_something = True
-        print("   These pods run with an fsGroup out of their OWN namespace's")
-        print("   allocated range, so the group on their files belongs to the")
-        print("   namespace and not to the application:")
-        for namespace, pod, group in sorted(namespace_derived)[:10]:
-            print("     %s/%s   fsGroup=%s" % (namespace, pod, group))
-        if len(namespace_derived) > 10:
-            print("     ... and %d more" % (len(namespace_derived) - 10))
-        print("     IF the destination claim is consumed from a DIFFERENT project,")
-        print("     the pod there is allocated a different GID and arrives at")
-        print("     files owned by this one. Into the same namespace, nothing")
-        print("     changes and there is nothing to do.")
-    if not said_something:
-        print("   nothing to say: every source driver agrees with Trident's")
-        print("   fsGroupPolicy, and no pod holding a claim takes its group from")
-        print("   its namespace. Migrating into the same namespace, ownership is")
-        print("   unaffected.")
+        # OpenShift allocates the GID range per namespace, and a pod that does not
+        # pin its own fsGroup is given one out of that range at admission. Moving the
+        # application to a claim used from another project therefore changes the
+        # group on its files. A pod that DOES pin one keeps it, so this stays quiet
+        # for those — which is most charts.
+        ranges = {}
+        for namespace in items("namespaces"):
+            meta = namespace.get("metadata") or {}
+            annotations = meta.get("annotations") or {}
+            text = annotations.get("openshift.io/sa.scc.supplemental-groups") \
+                or annotations.get("openshift.io/sa.scc.uid-range") or ""
+            match = re.match(r"^(\d+)[/-](\d+)$", text.split(",")[0].strip())
+            if match:
+                start, span = int(match.group(1)), int(match.group(2))
+                ranges[meta.get("name") or ""] = (start, start + span)
+
+        namespace_derived = []
+        for pod in PODS:
+            if not pod["claims"] or pod["fsgroup"] is None:
+                continue
+            window = ranges.get(pod["ns"])
+            if not window:
+                continue
+            if window[0] <= int(pod["fsgroup"]) < window[1]:
+                namespace_derived.append((pod["ns"], pod["name"], pod["fsgroup"]))
+        if namespace_derived:
+            said_something = True
+            print("   These pods run with an fsGroup out of their OWN namespace's")
+            print("   allocated range, so the group on their files belongs to the")
+            print("   namespace and not to the application:")
+            for namespace, pod, group in sorted(namespace_derived)[:10]:
+                print("     %s/%s   fsGroup=%s" % (namespace, pod, group))
+            if len(namespace_derived) > 10:
+                print("     ... and %d more" % (len(namespace_derived) - 10))
+            print("     IF the destination claim is consumed from a DIFFERENT project,")
+            print("     the pod there is allocated a different GID and arrives at")
+            print("     files owned by this one. Into the same namespace, nothing")
+            print("     changes and there is nothing to do.")
+        if not_known:
+            print("   unknown: the fsGroup behaviour of %d StorageClass(es) is not known: %s."
+                  % (len(not_known), ", ".join(not_known[:6])))
+        elif not said_something:
+            print("   nothing to say: every source driver agrees with Trident's")
+            print("   fsGroupPolicy, and no pod holding a claim takes its group from")
+            print("   its namespace. Migrating into the same namespace, ownership is")
+            print("   unaffected.")
 
     # ── 5. where the copy would be hot ──────────────────────────────────────────
     print()
     print("-- WHERE THE COPY WOULD BE HOT --")
     hot = [operator for operator in OPERATORS
            if operator["strategy"] in ("hold-operator", "needs-agreement")]
-    if not OPERATORS:
+    owners_unread = one("owners-unread").strip()
+    if owners_unread:
+        print("   unknown: how each application has to be stopped before its copy, because %s." % owners_unread)
+    if not OPERATORS and not owners_unread:
         print("   no operator owns anything that holds a claim, so every")
         print("   application here stops with a scale to zero and every copy is")
         print("   taken cold. This is the best case and it is common.")
-    elif not hot:
+    elif not hot and not owners_unread:
         print("   none — every operator found takes its own application down when")
         print("   its custom resource is patched to zero, so every copy can be")
         print("   taken with the engine stopped.")
-    else:
+    elif hot:
         print("   These applications CANNOT be stopped through their own custom")
         print("   resource. Until the controller is held down and the workload")
         print("   scaled underneath it, a copy of their volume is a copy of a")
@@ -3948,6 +5689,11 @@ TP_PY
   tp_blob engines        printf '%s' "$TP_DATA_ENGINES"
   tp_blob engine-not     printf '%s' "$TP_NOT_THE_ENGINE"
   tp_blob operators      printf '%s' "${TP_OPERATORS_TSV:-}"
+  if [ -n "${TP_NS_UNREAD:-}" ]; then
+    tp_blob owners-unread  printf '%s' "the claim list could not be read ($TP_NS_UNREAD)"
+  elif [ -n "${TP_OWNERS_UNREAD:-}" ]; then
+    tp_blob owners-unread  printf '%s' "the owners of some namespaces could not be worked out"
+  fi
   tp_blob pods           printf '%s' "$TP_PODS_JSON"
   tp_blob pvcs           $K get pvc -A -o json
   tp_blob namespaces     $K get ns -o json
@@ -3964,6 +5710,7 @@ TP_PY
   for TP_N in $TP_STAT_NODES; do
     tp_blob nodestats    $K get --raw "/api/v1/nodes/$TP_N/proxy/stats/summary"
   done
+  ${TP_PODS_JSON_OK:-true} || tp_blob pods-unread printf 'yes'
   tp_blob ontap-volumes  tp_ontap_volumes
 } | python3 -c "$TP_SECTION_G" || echo "   (no python3 here — section G skipped)"
 
@@ -3978,12 +5725,12 @@ TP_PY
 #
 # Needs python3, which sections C and F already use. It does not need jq.
 tp_inventory() {
-  TP_K="$K" TP_CTX="$CTX" TP_INV_JSON="$INV_JSON" TP_INV_MD="$INV_MD" \
+  TP_ALL_NODES="${TP_ALL_NODES:-false}" TP_K="$TP_CLI" TP_CTX="$CTX" TP_INV_JSON="$INV_JSON" TP_INV_MD="$INV_MD" \
   TP_NS_FILTER="$NS_FILTER" TP_COUNT_FILES="$TP_COUNT_FILES" TP_READ_TIMEOUT="$TP_READ_TIMEOUT" \
   TP_COUNT_TIMEOUT="${TP_COUNT_TIMEOUT:-60}" TP_COUNT_CAP="${TP_COUNT_CAP:-2000000}" \
   TP_COUNT_MAX_PVCS="${TP_COUNT_MAX_PVCS:-200}" \
   TP_DATA_ENGINES="$TP_DATA_ENGINES" TP_NOT_THE_ENGINE="$TP_NOT_THE_ENGINE" \
-  TP_REGISTRY_CRDS="$TP_REGISTRY_CRDS" TP_REFUSES_ZERO="$TP_REFUSES_ZERO" TP_CMO_RULE="$TP_CMO_RULE" \
+  TP_SC_FIELDS="${TP_SC_FIELDS:-}" TP_CLAIM_CONVENTIONS="${TP_CLAIM_CONVENTIONS:-}" TP_REGISTRY_CRDS="$TP_REGISTRY_CRDS" TP_REFUSES_ZERO="$TP_REFUSES_ZERO" TP_CMO_RULE="$TP_CMO_RULE" \
   TP_OUR_OWN_KIND="$TP_OUR_OWN_KIND" TP_OUR_OWN_GROUP="$TP_OUR_OWN_GROUP" \
   TP_OWNERSHIP_CONVENTIONS="$TP_OWNERSHIP_CONVENTIONS" TP_PLATFORM_NAMESPACES="$TP_PLATFORM_NAMESPACES" \
   TP_DEST_SUFFIX="${DEST_SUFFIX:--tp-dest}" TP_CSV="$CSV" \
@@ -3997,6 +5744,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 
 # ── tp-pre inventory: the machine-readable half of tp-pre.sh ────────────────
 # Read-only. The only verbs this process may send are get, auth (can-i) and
@@ -4026,7 +5774,11 @@ BIG_PVC_BYTES = TIB
 MANY_FILES = 1000000
 WARN_PCT, OVER_PCT = 70, 80
 
-READ_VERBS = ("get", "auth", "version")
+READ_VERBS = ("get", "auth", "version", "api-resources")
+# The shim of the whole script, when there is one: it answers from what was
+# already read. K stays the name written as the origin of each section.
+KC_FILE = os.environ.get("TP_KC_FILE", "")
+CLIENT = [sys.executable, "-I", KC_FILE] if KC_FILE else [K]
 
 
 def say(msg):
@@ -4042,13 +5794,13 @@ def kc(args, timeout):
     verb = args[0]
     if verb == "exec":
         ok = (COUNT_FILES and len(args) > 8 and args[-3:-1] == ["sh", "-c"]
-              and args[-1].startswith("find "))
+              and re.match(r"^\{ find '[^']*' -xdev -type f; echo \"rc=\$\?\" >&2; \} \| head -n \d+ \| wc -l$", args[-1]) is not None)
         if not ok:
             raise Forbidden("exec is only for the bounded find of --count-files")
     elif verb not in READ_VERBS:
         raise Forbidden("this collector is read-only; refused: %s" % verb)
     try:
-        p = subprocess.run([K] + args, stdin=subprocess.DEVNULL,
+        p = subprocess.run(CLIENT + args, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            universal_newlines=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -4152,6 +5904,46 @@ def kget(name, resource, cluster=False, ns=None, jsonpath=None, label=None):
         return Res("unknown", reason=reason)
     sec(name, origin, "ok")
     return Res("ok", items)
+
+
+PAGE = int(os.environ.get("TP_PAGE_SIZE", "500") or 500)
+
+
+def kpaged(name, resource, path, kind, trim=None, query=""):
+    """A list read page by page (limit/continue), each page trimmed before it is
+    kept, so a large cluster is never one JSON document in memory. When the raw
+    path is not served or is refused, the ordinary `get` answers instead."""
+    origin = "%s get --raw %s?limit=%d" % (K, path, PAGE)
+    items, cont, pages = [], "", 0
+    if not NS_FILTER:
+        while True:
+            url = "%s?limit=%d%s" % (path, PAGE, query)
+            if cont:
+                url += "&continue=" + urllib.parse.quote(cont, safe="")
+            rc, out, err = kc(["get", "--raw", url], READ_TIMEOUT)
+            if rc != 0:
+                break
+            try:
+                data = json.loads(out)
+                page = data["items"]
+            except (ValueError, KeyError, TypeError):
+                break
+            for o in page:
+                o.setdefault("kind", kind)
+                items.append(trim(o) if trim else o)
+            pages += 1
+            cont = (data.get("metadata") or {}).get("continue") or ""
+            if not cont:
+                progress("%s  (%d page(s), %d item(s))" % (origin, pages, len(items)))
+                sec(name, origin, "ok")
+                return Res("ok", items)
+    res = kget(name, resource)
+    if res.ok:
+        for o in res.items:
+            o.setdefault("kind", kind)
+        if trim:
+            res.items = [trim(o) for o in res.items]
+    return res
 
 
 def kget_by_namespace(name, resource, jsonpath, origin):
@@ -4270,8 +6062,12 @@ REDACTED = "<redacted>"
 STORAGE_KEY = re.compile(r"storage[-_.]?class|persist|volumeclaim|pvc|claim|storage|volume|accessmode|mountpath", re.I)
 STORAGE_LEAF = {"size", "enabled", "class", "type", "accessmode", "accessmodes", "existingclaim", "mountpath"}
 SECRET_KEY = re.compile(r"pass|secret|token|key|cred|auth|cert|private|bearer|salt|dsn|conn|session|cookie|signature", re.I)
-ANNO_KEEP = ("argocd.argoproj.io/", "meta.helm.sh/", "cluster-autoscaler.kubernetes.io/",
-             "sidecar.istio.io/", "linkerd.io/", "backup.velero.io/")
+# Exact keys, never a prefix: any key can be written under a domain.
+ANNO_KEEP = frozenset((
+    "argocd.argoproj.io/tracking-id", "argocd.argoproj.io/sync-wave", "argocd.argoproj.io/sync-options",
+    "argocd.argoproj.io/hook", "argocd.argoproj.io/compare-options", "meta.helm.sh/release-name",
+    "meta.helm.sh/release-namespace", "cluster-autoscaler.kubernetes.io/safe-to-evict", "sidecar.istio.io/inject",
+    "linkerd.io/inject", "backup.velero.io/backup-volumes", "backup.velero.io/backup-volumes-excludes"))
 MAX_STR = 300
 
 
@@ -4288,6 +6084,8 @@ def safe_url(value):
 def keep_key(path):
     leaf = str(path[-1]) if path else ""
     if not leaf or SECRET_KEY.search(leaf):
+        return False
+    if any(str(p_).lower().endswith(("labels", "annotations")) for p_ in path[:-1]):
         return False
     if STORAGE_KEY.search(leaf):
         return True
@@ -4324,7 +6122,8 @@ def scrub_namevalue(items):
         if not isinstance(it, dict):
             continue
         name = str(it.get("name", ""))
-        ok = (not SECRET_KEY.search(name)) and bool(STORAGE_KEY.search(name))
+        # "persistence.labels.team" is judged by its parts, as values are.
+        ok = (not SECRET_KEY.search(name)) and keep_key(re.split(r"(?<!\\)\.", name))
         row = collections.OrderedDict([("name", name)])
         for k, v in it.items():
             if k == "name":
@@ -4406,7 +6205,7 @@ def meta_view(o, with_labels=True):
             out[k] = m[k]
     if with_labels and m.get("labels"):
         out["labels"] = plain(m["labels"])
-    an = {k: v for k, v in (m.get("annotations") or {}).items() if k.startswith(ANNO_KEEP)}
+    an = {k: v for k, v in (m.get("annotations") or {}).items() if k in ANNO_KEEP}
     if an:
         out["annotations"] = plain(an)
     if m.get("ownerReferences"):
@@ -4469,6 +6268,17 @@ def source_view(s):
     return out
 
 
+# Sync options are a list of strings anybody can write into: only the ones Argo
+# CD defines are copied.
+KNOWN_SYNC = re.compile(r"^(CreateNamespace|PruneLast|ApplyOutOfSyncOnly|ServerSideApply|Replace|RespectIgnoreDifferences|"
+                        r"FailOnSharedResource|Validate|SkipDryRunOnMissingResource|Prune|Delete|Force)=(true|false|confirm)$|"
+                        r"^PrunePropagationPolicy=(foreground|background|orphan)$")
+
+
+def sync_options(value):
+    return [o if isinstance(o, str) and KNOWN_SYNC.match(o) else "<omitted>" for o in value or []]
+
+
 def app_spec_view(spec):
     spec = spec if isinstance(spec, dict) else {}
     out = collections.OrderedDict()
@@ -4482,12 +6292,20 @@ def app_spec_view(spec):
                                                   ("namespace", dest.get("namespace"))])
     pol = spec.get("syncPolicy")
     if isinstance(pol, dict):
-        pv = pick(pol, ("automated", "syncOptions", "retry"))
+        pv = pick(pol, ("automated", "retry"))
+        if "syncOptions" in pol:
+            pv["syncOptions"] = sync_options(pol["syncOptions"])
         if "managedNamespaceMetadata" in pol:
             pv["managedNamespaceMetadata"] = scrub_obj(pol["managedNamespaceMetadata"])
         out["syncPolicy"] = pv
     if "ignoreDifferences" in spec:
-        out["ignoreDifferences"] = plain(spec["ignoreDifferences"])
+        # A jq expression is the customer's own code: only how many there are.
+        out["ignoreDifferences"] = []
+        for x in spec["ignoreDifferences"] or []:
+            row = pick(x, ("group", "kind", "name", "namespace", "jsonPointers", "managedFieldsManagers"))
+            if isinstance(x, dict) and x.get("jqPathExpressions"):
+                row["jqPathExpressions_count"] = len(x["jqPathExpressions"])
+            out["ignoreDifferences"].append(row)
     if "info" in spec:
         out["info"] = scrub_namevalue(spec["info"])
     out.update(pick(spec, ("revisionHistoryLimit",)))
@@ -4534,6 +6352,8 @@ def gen_view(g):
             out[k] = safe_url(v)
         elif k == "template":
             out[k] = template_view(v)
+        elif k == "labels" and isinstance(v, list):
+            out[k] = [REDACTED for _ in v]
         elif k in ("elements", "values", "params", "parameters", "input"):
             out[k] = scrub_obj(v, [k])
         elif isinstance(v, (dict, list)):
@@ -4575,13 +6395,17 @@ def appset_view(s):
 
 def project_view(p):
     spec = p.get("spec") or {}
-    sp = pick(spec, ("description", "sourceNamespaces", "clusterResourceWhitelist", "clusterResourceBlacklist",
-                     "namespaceResourceWhitelist", "namespaceResourceBlacklist", "orphanedResources", "syncWindows"))
+    # Descriptions are free text, and a role names people and groups.
+    sp = pick(spec, ("sourceNamespaces", "clusterResourceWhitelist", "clusterResourceBlacklist",
+                     "namespaceResourceWhitelist", "namespaceResourceBlacklist", "orphanedResources"))
+    sp["syncWindows"] = [pick(w, ("schedule", "duration", "kind", "applications", "namespaces", "clusters",
+                                  "manualSync", "timeZone", "andOperator"))
+                         for w in spec.get("syncWindows") or [] if isinstance(w, dict)]
     sp["sourceRepos"] = [safe_url(x) for x in spec.get("sourceRepos") or []]
     sp["destinations"] = [collections.OrderedDict([("server", safe_url(d.get("server"))), ("name", d.get("name")),
                                                    ("namespace", d.get("namespace"))])
                           for d in spec.get("destinations") or [] if isinstance(d, dict)]
-    sp["roles"] = [pick(r, ("name", "description", "policies", "groups")) for r in spec.get("roles") or [] if isinstance(r, dict)]
+    sp["roles_count"] = len(spec.get("roles") or [])
     sp["signature_keys_count"] = len(spec.get("signatureKeys") or [])
     return collections.OrderedDict([("metadata", meta_view(p)), ("spec", sp)])
 
@@ -4638,7 +6462,7 @@ def tmpl_view(t):
     t = t if isinstance(t, dict) else {}
     out = collections.OrderedDict()
     out["labels"] = plain(meta(t).get("labels") or {})
-    an = {k: v for k, v in (meta(t).get("annotations") or {}).items() if k.startswith(ANNO_KEEP)}
+    an = {k: v for k, v in (meta(t).get("annotations") or {}).items() if k in ANNO_KEEP}
     if an:
         out["annotations"] = plain(an)
     out["spec"] = pod_spec_view(t.get("spec"))
@@ -4757,7 +6581,9 @@ else:
 
 
 def can_i(verb, resource, all_ns):
-    args = ["auth", "can-i", verb, resource] + (["-A"] if all_ns else [])
+    # "nodes --subresource=proxy", never "nodes/proxy": kubectl reads that as
+    # the node called "proxy" and answers for `get nodes`.
+    args = ["auth", "can-i", verb] + resource.split() + (["-A"] if all_ns else [])
     rc, out, err = kc(args, 60)
     ans = (out or "").strip().splitlines()[:1]
     ans = ans[0] if ans else ""
@@ -4775,7 +6601,7 @@ PERMS = [
     ("list volumesnapshotclasses", "list", "volumesnapshotclasses.snapshot.storage.k8s.io", "none"),
     ("list customresourcedefinitions", "list", "customresourcedefinitions.apiextensions.k8s.io", "none"),
     ("list nodes", "list", "nodes", "none"),
-    ("get nodes/proxy (used bytes, inodes, node disk)", "get", "nodes/proxy", "none"),
+    ("get nodes/proxy (used bytes, inodes, node disk)", "get", "nodes --subresource=proxy", "none"),
     ("list nodes.metrics.k8s.io (metrics API)", "list", "nodes.metrics.k8s.io", "none"),
     ("list statefulsets -A", "list", "statefulsets.apps", None),
     ("list applications.argoproj.io -A", "list", "applications.argoproj.io", None),
@@ -4787,7 +6613,7 @@ PERMS = [
     ("list jobs.batch -A", "list", "jobs.batch", None),
     ("list horizontalpodautoscalers.autoscaling -A", "list", "horizontalpodautoscalers.autoscaling", None),
     ("list poddisruptionbudgets.policy -A", "list", "poddisruptionbudgets.policy", None),
-    ("create pods/exec (only for --count-files)", "create", "pods/exec", None),
+    ("create pods/exec (only for --count-files)", "create", "pods --subresource=exec", None),
 ]
 perms = []
 for label, verb, res, scope in PERMS:
@@ -4799,12 +6625,63 @@ inv["permissions"] = perms
 
 # ── 1. the batch reads, once per type ───────────────────────────────────────
 R = {}
-R["pvc"] = kget("pvc", "persistentvolumeclaims")
+R["pvc"] = kpaged("pvc", "persistentvolumeclaims", "/api/v1/persistentvolumeclaims", "PersistentVolumeClaim")
 R["pv"] = kget("pv", "persistentvolumes", cluster=True)
 R["sc"] = kget("storageclasses", "storageclasses.storage.k8s.io", cluster=True)
-R["pods"] = kget("pods", "pods")
-R["deploy"] = kget("deployments", "deployments.apps")
-R["sts"] = kget("statefulsets", "statefulsets.apps")
+POD_KEEP = (("metadata", ("name", "namespace", "labels", "annotations", "ownerReferences")),
+            ("spec", ("nodeName", "volumes", "containers", "initContainers", "imagePullSecrets", "affinity",
+                      "nodeSelector", "topologySpreadConstraints", "hostNetwork")),
+            ("status", ("phase", "podIP", "conditions")))
+
+
+def slim_pod(p):
+    """Only what the inventory reads of a pod: a large cluster has tens of
+    thousands of them in memory at once."""
+    out = {"kind": "Pod"}
+    for part, keys in POD_KEEP:
+        have = p.get(part) or {}
+        out[part] = {k: have[k] for k in keys if k in have}
+    for field in ("containers", "initContainers"):
+        if field in out["spec"]:
+            out["spec"][field] = [{k: c[k] for k in ("name", "image", "volumeMounts", "resources", "command", "args", "env",
+                                                     "envNames", "envSkipped") if k in c}
+                                  for c in out["spec"][field] or []]
+    if out["status"].get("conditions"):
+        out["status"]["conditions"] = [c for c in out["status"]["conditions"] if c.get("type") == "Ready"]
+    return out
+
+
+def shared(pairs):
+    """One string for each key and short value: parsed a pod at a time, every
+    pod would otherwise carry its own copy of them."""
+    return {sys.intern(k): (sys.intern(v) if isinstance(v, str) and len(v) < 80 else v) for k, v in pairs}
+
+
+def pods_read():
+    """The pods from the shim's cache, one line at a time: never the whole list
+    as one text and one document at once."""
+    cache = os.environ.get("TP_CACHE_DIR", "")
+    path = os.path.join(cache, "lists", "pods", "all.json")
+    if KC_FILE and cache and os.path.exists(os.path.join(cache, "lists", "pods", "ok")) and not NS_FILTER:
+        progress("%s get pods -A -o json" % K)
+        items = []
+        with open(path, "rb") as fh:
+            fh.readline()
+            for line in fh:
+                line = line.strip().rstrip(b",")
+                if line and line != b"]}":
+                    items.append(slim_pod(json.loads(line.decode("utf-8"), object_pairs_hook=shared)))
+        sec("pods", "%s get pods -A -o json" % K, "ok")
+        return Res("ok", items)
+    res = kget("pods", "pods")
+    if res.ok:
+        res.items = [slim_pod(p) for p in res.items]
+    return res
+
+
+R["pods"] = pods_read()
+R["deploy"] = kpaged("deployments", "deployments.apps", "/apis/apps/v1/deployments", "Deployment")
+R["sts"] = kpaged("statefulsets", "statefulsets.apps", "/apis/apps/v1/statefulsets", "StatefulSet")
 R["ds"] = kget("daemonsets", "daemonsets.apps")
 R["rs"] = kget("replicasets", "replicasets.apps")
 R["job"] = kget("jobs", "jobs.batch")
@@ -4813,10 +6690,10 @@ R["nodes"] = kget("nodes", "nodes", cluster=True)
 R["vsc"] = kget("volumesnapshotclasses", "volumesnapshotclasses.snapshot.storage.k8s.io", cluster=True)
 R["csidriver"] = kget("csidrivers", "csidrivers.storage.k8s.io", cluster=True)
 R["crd"] = kget("crds", "customresourcedefinitions.apiextensions.k8s.io", cluster=True,
-                jsonpath='jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.spec.group}{"\\t"}{.spec.names.kind}{"\\t"}{.spec.versions[*].name}{"\\t"}{.metadata.labels.app\\.kubernetes\\.io/version}{"\\n"}{end}',
+                jsonpath='jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.spec.group}{"\\t"}{.spec.names.kind}{"\\t"}{.spec.versions[*].name}{"\\t"}{.metadata.labels.app\\.kubernetes\\.io/version}{"\\t"}{.spec.scope}{"\\n"}{end}',
                 label="get customresourcedefinitions (names only)")
 R["csv"] = kget("olm_csv", "clusterserviceversions.operators.coreos.com",
-                jsonpath='jsonpath={range .items[*]}{.metadata.namespace}{"\\t"}{.metadata.name}{"\\t"}{.spec.version}{"\\t"}{.status.phase}{"\\t"}{.status.reason}{"\\t"}{.spec.customresourcedefinitions.owned[*].kind}{"\\n"}{end}',
+                jsonpath='jsonpath={range .items[*]}{.metadata.namespace}{"\\t"}{.metadata.name}{"\\t"}{.spec.version}{"\\t"}{.status.phase}{"\\t"}{.status.reason}{"\\t"}{.spec.customresourcedefinitions.owned[*].kind}{"\\t"}{.spec.customresourcedefinitions.owned[*].name}{"\\n"}{end}',
                 label="get clusterserviceversions (names and versions only)")
 R["namespaces"] = kget("namespaces", "namespaces", cluster=True)
 R["services"] = kget("services", "services")
@@ -4828,9 +6705,24 @@ R["argocd_cr"] = kget("argo_argocd_cr", "argocds.argoproj.io")
 R["appprojects"] = kget("argo_appprojects", "appprojects.argoproj.io")
 R["hpa"] = kget("horizontalpodautoscalers", "horizontalpodautoscalers.autoscaling")
 R["pdb"] = kget("poddisruptionbudgets", "poddisruptionbudgets.policy")
+R["velero"] = kget("velero_schedules", "schedules.velero.io")
+R["scheduledbackups"] = kget("cnpg_scheduled_backups", "scheduledbackups.postgresql.cnpg.io")
+R["snapshots"] = kget("volume_snapshots", "volumesnapshots.snapshot.storage.k8s.io")
+R["datasources"] = kget("data_sources", "datasources.cdi.kubevirt.io")
+R["importcrons"] = kget("data_import_crons", "dataimportcrons.cdi.kubevirt.io")
+R["dc"] = kget("deploymentconfigs", "deploymentconfigs.apps.openshift.io")
+R["rc"] = kget("replicationcontrollers", "replicationcontrollers")
+for _k, _n in (("DeploymentConfig", "dc"), ("ReplicationController", "rc")):
+    for _o in R[_n].items if R[_n].ok else []:
+        _o.setdefault("kind", _k)
+R["events"] = kpaged("pvc_events", "events", "/api/v1/events", "Event",
+                     query="&fieldSelector=involvedObject.kind%3DPersistentVolumeClaim")
 R["fx_ks"] = kget("flux_kustomizations", "kustomizations.kustomize.toolkit.fluxcd.io")
 R["fx_hr"] = kget("flux_helmreleases", "helmreleases.helm.toolkit.fluxcd.io")
 R["fx_git"] = kget("flux_gitrepositories", "gitrepositories.source.toolkit.fluxcd.io")
+R["fx_oci"] = kget("flux_ocirepositories", "ocirepositories.source.toolkit.fluxcd.io")
+R["fx_bucket"] = kget("flux_buckets", "buckets.source.toolkit.fluxcd.io")
+R["fx_helmrepo"] = kget("flux_helmrepositories", "helmrepositories.source.toolkit.fluxcd.io")
 R["tbc"] = kget("trident_tbc", "tridentbackendconfigs.trident.netapp.io")
 R["tbe"] = kget("trident_backends", "tridentbackends.trident.netapp.io")
 R["tver"] = kget("trident_versions", "tridentversions.trident.netapp.io")
@@ -4848,6 +6740,196 @@ def L(name):
     return R[name].items if R[name].ok else []
 
 
+# ── what a read that failed cannot be allowed to say ────────────────────────
+# A value built from a read that failed comes out empty, and empty reads as
+# "none", "no" or 0. One rule, applied to what is written and only there (the
+# counting above uses the values as they are): in a field that depends on a
+# read that failed, anything empty becomes `unknown` with the reads by name. A
+# value that was found stays.
+READ_GROUPS = {
+    "who": ("pvc", "pods", "deploy", "sts", "ds", "rs", "job", "cronjob", "crd", "dc", "rc"),
+    "pods": ("pods",),
+    "git": ("apps", "appsets", "argocd_cr", "fx_ks", "fx_hr", "fx_git", "fx_oci", "fx_bucket", "fx_helmrepo"),
+    "sc": ("sc",),
+    "pv": ("pv",),
+    "provisioner": ("sc", "pv"),
+    "smb": ("pv", "sc", "csidriver"),
+    "backend": ("tbc", "tbe", "sc"),
+    "olm": ("csv",),
+    "snap": ("snapshots", "vsc"),
+    "stats": ("nodes",),
+    "services": ("services",),
+}
+# Read straight from the claim, or computed from its name.
+OWN_FIELDS = {"namespace", "name", "claim", "phase", "requested_bytes", "capacity_bytes", "used_bytes", "used_note",
+              "storage_class", "storageClass", "access_modes", "accessModes", "volume_mode", "volumeMode", "volume",
+              "pv", "size", "labels", "annotations", "inodes_used", "file_count", "platform",
+              "destination_name_note", "destNameNote"}
+FIELD_GROUPS = dict(
+    [(k, ("git", "who")) for k in ("gitops", "helm_release", "helmRelease", "argo_repo", "argo_path", "argoRepo",
+                                   "argoPath", "git_repo", "git_path", "gitRepo", "gitPath", "storage_class_set_in",
+                                   "storageClassSetIn")]
+    + [(k, ("pods",)) for k in ("pod", "mounted", "mounted_by", "images", "pod_controller")]
+    + [(k, ("who", "olm")) for k in ("olm_csv", "olmCsv")]
+    + [("fsType", ("sc",)), ("reclaim_policy", ("pv",)), ("provisioner", ("provisioner",)), ("smb", ("smb",))]
+    + [(k, ("backend",)) for k in ("trident_backend", "tridentBackend")]
+    + [("snapshots", ("snap",)), ("used_source", ("stats",)), ("inodes_source", ("stats",))]
+    + [(k, ("services", "who", "pv")) for k in ("serves_claims", "servesClaims")])
+
+
+LOOSE = [None]     # whether the claim being written has no known owner, None for a list
+
+
+def owner_known(row):
+    workload = str(row.get("workload", row.get("holder", "")))
+    operator = row.get("owner", {}).get("operator", "") if isinstance(row.get("owner"), dict) else row.get("operator", "")
+    return any("/" in str(x) and not str(x).startswith(("none", "unknown")) for x in (workload, operator))
+
+
+def needs_custom(row):
+    """Whether a refused custom type can change what is said about this claim:
+    nothing else says whose it is, or the refused type is its owner's."""
+    if not owner_known(row):
+        return True
+    refused = set(CUSTOM_REFUSED) | {c["kind"] for c in crds if c["name"] in CR_UNREAD}
+    if not refused:
+        return False
+    owner = row.get("owner") if isinstance(row.get("owner"), dict) else row
+    mine = [str(owner.get("operator", "")), str(row.get("workload", row.get("holder", ""))),
+            str(row.get("custom_resource", row.get("customResource", "")))]
+    return any(x.partition("/")[0] in refused for x in mine)
+
+
+def not_read(*groups):
+    """`unknown: ... not read` for the reads of these groups that failed, or None."""
+    names = [n for g in groups for n in READ_GROUPS[g] if n in R and R[n].status == "unknown"]
+    if "who" in groups:
+        # The types swept for "who names this claim" matter only where nothing
+        # else says whose the claim is: this claim, or for a list any claim.
+        if LOOSE[0] if LOOSE[0] is not None else any(needs_custom(r) for r in rows):
+            names += sorted(CUSTOM_REFUSED)
+            if CR_UNREAD:
+                names.append("%d custom resource type(s)" % len(CR_UNREAD))
+    if "stats" in groups and STATS_ERR:
+        names.append("nodes/proxy")
+    if not names:
+        return None
+    return "unknown: %s not read%s" % (", ".join(names[:4]), " and more" if len(names) > 4 else "")
+
+
+def is_nothing(v):
+    if isinstance(v, str):
+        return v.strip().lower() in ("", "-", "0", "no", "false", "n/a") or v.startswith("none")
+    return v is None or v is False or v == 0 or v == [] or v == {}
+
+
+def masked(value, field):
+    """`value` of `field`, with what was not read said instead of nothing."""
+    if field in OWN_FIELDS:
+        return value
+    if isinstance(value, dict) and value:
+        # A nested "namespace" or "name" is not the claim's own.
+        # With the operator known, "not supported" is what the product's list says.
+        op_kind = str(value.get("operator", "")).partition("/")[0]
+        kept = {"operator_supported"} if "/" in str(value.get("operator", "")) and op_kind not in SUP_KINDS else set()
+        kept |= {"named_by", "in_text", "namers_unread"}        # names only: what was not read has its own field
+        return collections.OrderedDict((k, v if str(k).startswith("_") or k in kept
+                                        else masked(v, k if k in FIELD_GROUPS else field))
+                                       for k, v in value.items())
+    why = not_read(*FIELD_GROUPS.get(field, ("who",)))
+    if why and is_nothing(value):
+        return why
+    if why and isinstance(value, list):
+        return [masked(x, field) if isinstance(x, dict) else x for x in value]
+    return value
+
+
+# Columns that are a conclusion about a claim rather than a value read off it.
+CONCLUDED = {"holder", "ownerKind", "fromTemplate", "cutover", "claimState", "createdBy", "controlChain", "certainty",
+             "evidence", "route", "operator", "operatorSupported", "olmCsv", "gitops", "helmRelease",
+             "storageClassSetIn", "argoRepo", "argoPath", "gitRepo", "gitPath", "customResource", "application",
+             "applicationType", "servesClaims", "copyOf", "leader", "pod_controller"}
+
+
+def not_trident(storage_class):
+    """The classes were read and this one is not Trident's: its claims have no
+    backend, whatever else could not be read."""
+    return R["sc"].ok and (SC.get(storage_class) or {}).get("provisioner") != "csi.trident.netapp.io"
+
+
+def masked_inventory(inv):
+    """The inventory as it is written: copies where something had to be said.
+    `inv` and the rows keep their values, which the summary still counts with."""
+    out = collections.OrderedDict(inv)
+    if isinstance(out.get("pvcs"), list):
+        written_rows = []
+        for r in out["pvcs"]:
+            LOOSE[0] = needs_custom(r)
+            written_rows.append(collections.OrderedDict((k, v if k.startswith("_") else masked(v, k))
+                                                        for k, v in r.items()))
+        LOOSE[0] = None
+        out["pvcs"] = written_rows
+        for written_, row_ in zip(out["pvcs"], inv["pvcs"]):
+            if "trident_backend" in row_ and not_trident(row_.get("storage_class")):
+                written_["trident_backend"] = row_["trident_backend"]
+        for row_ in out["pvcs"]:
+            LOOSE[0] = needs_custom(row_)
+            why_ = not_read("who", "git")
+            if why_:
+                row_["not_read"] = why_
+        LOOSE[0] = None
+
+    def section(holder, name):
+        """A copy of holder[name], put in its place."""
+        if isinstance(holder.get(name), dict):
+            holder[name] = collections.OrderedDict(holder[name])
+            return holder[name]
+        return None
+
+    def say_for(holder, key, *groups):
+        why = not_read(*groups) if holder is not None else None
+        if why and is_nothing(holder.get(key)):
+            holder[key] = why
+
+    operators = section(out, "operators")
+    say_for(operators, "owning_claims", "who")
+    if operators is not None and isinstance(operators.get("owning_claims"), list):
+        operators["owning_claims"] = [collections.OrderedDict(x) for x in operators["owning_claims"]]
+        for owned in operators["owning_claims"]:
+            if owned.get("kind") in SUP_KINDS:      # otherwise "no" is what the list says
+                say_for(owned, "supported", "who")
+    say_for(operators, "unsupported_owning_claims", "who")
+    say_for(section(out, "smb"), "claims", "smb")
+    network = section(out, "network")
+    lost = [n for n in ("idms", "icsp") if n in R and R[n].status == "unknown"]
+    if network is not None and lost and is_nothing(network.get("image_mirror_rules")):
+        network["image_mirror_rules"] = "unknown: %s not read" % ", ".join(lost)
+    gitops = section(out, "gitops")
+    argo = section(gitops, "argocd") if gitops is not None else None
+    if argo is not None:
+        say_for(argo, "argo_namespaces", "git")
+        if isinstance(argo.get("applicationsets"), list):
+            argo["applicationsets"] = [collections.OrderedDict(x) for x in argo["applicationsets"]]
+            for one_set in argo["applicationsets"]:
+                say_for(one_set, "generated_applications", "git")
+    if isinstance(out.get("applications"), list):
+        out["applications"] = [collections.OrderedDict(x) for x in out["applications"]]
+        for app_ in out["applications"]:
+            say_for(app_, "replication_facts", "who")
+    # A section that is a list built from objects: with one of them unread, the
+    # list itself may be short or grouped wrongly, and the file says which.
+    partial = collections.OrderedDict()
+    for name, groups in (("applications", ("who", "git", "services")), ("open_questions", ("who", "git", "services")),
+                         ("operators", ("who", "olm")), ("gitops", ("who", "git")), ("blobs", ("who", "git")),
+                         ("statefulsets_with_volume_claim_templates", ("who",))):
+        why = not_read(*groups)
+        if why:
+            partial[name] = why
+    if partial:
+        out["not_read"] = partial
+    return out
+
+
 # ── 2. who holds what: pods, workloads, owners ──────────────────────────────
 SUPPORTED = []   # (kind, resource, group)
 for pair in REGISTRY_CRDS.split(";"):
@@ -4860,9 +6942,14 @@ SUP_KINDS = {k for k, _, _ in SUPPORTED}
 
 OBJ = {}
 for kind, rname in (("Deployment", "deploy"), ("StatefulSet", "sts"), ("DaemonSet", "ds"),
-                    ("ReplicaSet", "rs"), ("Job", "job"), ("CronJob", "cronjob")):
+                    ("ReplicaSet", "rs"), ("Job", "job"), ("CronJob", "cronjob"),
+                    ("DeploymentConfig", "dc"), ("ReplicationController", "rc")):
     for o in L(rname):
         OBJ[(kind,) + key(o)] = o
+# A pod can own a pod: the hotplug pod of a VM disk (hp-volume-*) is owned by
+# the virt-launcher pod, which is owned by the VirtualMachineInstance.
+for o in L("pods"):
+    OBJ[("Pod",) + key(o)] = o
 
 CORE_GROUPS = ("", "apps", "batch", "apps.openshift.io")
 WORKLOAD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "DeploymentConfig",
@@ -4878,6 +6965,8 @@ def owner_of(o):
 
 
 CUSTOM_OBJ = {}   # (kind, group, namespace) -> {name: object}, or None when unreadable
+CUSTOM_ALL = {}      # (kind, group) -> {namespace: {name: object}} read once, None when refused
+CUSTOM_REFUSED = set()   # kinds whose list was refused or failed (not merely absent)
 GAPS = {}         # id(object) -> why the owner chain above it could not be followed
 CHAIN_READ_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob")
 
@@ -4892,12 +6981,30 @@ def custom_owner(ref, ns):
     ck = (kind, grp, ns)
     if ck not in CUSTOM_OBJ:
         found = None
+        # One read of the kind for the whole cluster, split here: asking each
+        # namespace would be one request per namespace.
+        if (kind, grp) not in CUSTOM_ALL:
+            CUSTOM_ALL[(kind, grp)] = None
+            rc, out, err = kc(["get", "%s.%s" % (kind, grp), "-A", "-o", "json"], READ_TIMEOUT)
+            if rc == 0:
+                try:
+                    split = collections.defaultdict(dict)
+                    for i in parse_items(out):
+                        split[meta(i).get("namespace")][meta(i).get("name")] = i
+                    CUSTOM_ALL[(kind, grp)] = split
+                except ValueError:
+                    pass
+        if CUSTOM_ALL[(kind, grp)] is not None:
+            CUSTOM_OBJ[ck] = CUSTOM_ALL[(kind, grp)].get(ns, {})
+            return (CUSTOM_OBJ[ck] or {}).get(ref.get("name"))
         rc, out, err = kc(["get", "%s.%s" % (kind, grp), "-n", ns, "-o", "json"], READ_TIMEOUT)
         if rc == 0:
             try:
                 found = {meta(i).get("name"): i for i in parse_items(out)}
             except ValueError:
                 found = None
+        if found is None and not is_absent(err):
+            CUSTOM_REFUSED.add(kind)
         CUSTOM_OBJ[ck] = found
     return (CUSTOM_OBJ[ck] or {}).get(ref.get("name"))
 
@@ -4922,7 +7029,7 @@ def chain_of(o):
         if k in OBJ:
             cur = OBJ[k]
         elif (ref.get("kind"), grp) == OUR_OWN:
-            break   # ours: the chain ends here, and there is nothing above it to read
+            break   # the product's own: the chain ends here, and there is nothing above it to read
         elif grp not in CORE_GROUPS and ref.get("kind") not in SUP_KINDS:
             nxt = custom_owner(ref, ns)
             if nxt is None:
@@ -4937,6 +7044,43 @@ def chain_of(o):
                     ref.get("kind"), ref.get("name"), ref.get("kind"))
             break
     return out, cur
+
+
+VM_KIND, VM_GROUP = "VirtualMachine", "kubevirt.io"
+HAVE_VM = True   # set from the CRD list in section 5; True while that list is unread
+
+
+def vms_of(ns):
+    """{name: VirtualMachine} of one namespace, read once; {} without KubeVirt."""
+    if not HAVE_VM:
+        return {}
+    custom_owner({"kind": VM_KIND, "apiVersion": VM_GROUP + "/v1", "name": ""}, ns)
+    return CUSTOM_OBJ.get((VM_KIND, VM_GROUP, ns)) or {}
+
+
+def vm_of_claim(pvc, ns, name):
+    """The VirtualMachine whose disk this claim is, running or not, or None.
+
+    Two ways: a VM's own spec.template.spec.volumes names the claim
+    (persistentVolumeClaim.claimName, or dataVolume.name: the claim of a
+    DataVolume carries its name), or the claim belongs to a DataVolume that a
+    VM owns (dataVolumeTemplates). A DataVolume no VM owns or names is not
+    a VM disk."""
+    vms = vms_of(ns)
+    for vname in sorted(vms):
+        vspec = ((vms[vname].get("spec") or {}).get("template") or {}).get("spec") or {}
+        for v in vspec.get("volumes") or []:
+            if name in ((v.get("persistentVolumeClaim") or {}).get("claimName"),
+                        (v.get("dataVolume") or {}).get("name")):
+                return vms[vname]
+    for ref in (pvc.get("metadata") or {}).get("ownerReferences") or []:
+        if ref.get("kind") != "DataVolume":
+            continue
+        dv = custom_owner(ref, ns)
+        up = owner_of(dv) if dv else None
+        if up and up.get("kind") == VM_KIND and up.get("name") in vms:
+            return vms[up["name"]]
+    return None
 
 
 TRACK = re.compile(r"^(?:(?P<appns>[^_:]+)_)?(?P<app>[^:]+):")
@@ -4967,11 +7111,16 @@ def gitops_of(*objs):
         if a.get("meta.helm.sh/release-name") or lab.get("app.kubernetes.io/managed-by") == "Helm":
             return {"manager": "helm", "app": a.get("meta.helm.sh/release-name", "unknown"),
                     "via": "helm annotation"}
-    # app.kubernetes.io/instance alone is a weak sign: only a hint, and only if Argo exists
     for o in objs:
-        if o and labels(o).get("app.kubernetes.io/instance") and R["apps"].ok and R["apps"].items:
-            return {"manager": "argocd?", "app": labels(o)["app.kubernetes.io/instance"],
-                    "via": "app.kubernetes.io/instance label (weak: Argo CD default tracking)"}
+        if not o:
+            continue
+        hit = APP_OF.get((o.get("kind"), meta(o).get("namespace"), meta(o).get("name")))
+        if hit:
+            return {"manager": "argocd", "app": hit[1], "app_namespace": hit[0], "via": "Application status.resources"}
+    for o in objs:
+        if o and labels(o).get("app.kubernetes.io/instance"):
+            return {"manager": "nobody", "via": "only the label app.kubernetes.io/instance=%s, which is not proof of Argo CD"
+                    % labels(o)["app.kubernetes.io/instance"]}
     return {"manager": "nobody", "via": "no tracking annotation or label found"}
 
 
@@ -5018,11 +7167,18 @@ def dest_name_note(name):
                      "its own name is too long." % (len(name), MAX_LABEL))
 
 
-def conv_operator(ns, objs):
+CLAIM_CONV = []
+for _w in os.environ.get("TP_CLAIM_CONVENTIONS", "").split():
+    _f = _w.split("|")
+    if len(_f) >= 3 and _f[0]:
+        CLAIM_CONV.append((_f[0], _f[1], _f[2], _f[3] if len(_f) > 3 else ""))
+
+
+def conv_operator(ns, objs, conventions=None):
     """An operator that manages a workload by label and owns it by no ownerReference.
     Confirmed by reading the custom resource it names. -> (cr or None, why unknown or None)"""
     why = None
-    for kind, res, namelabel, req in OWN_CONV:
+    for kind, res, namelabel, req in (OWN_CONV if conventions is None else conventions):
         need = [r.split("=", 1) for r in req.split(",") if r]
         for o in objs:
             lab = labels(o)
@@ -5066,7 +7222,7 @@ def csv_of(kind, group):
     """The OLM ClusterServiceVersion that owns this custom resource kind."""
     if not R["csv"].ok:
         return "unknown: %s" % R["csv"].say("the ClusterServiceVersion list was not read").replace("unknown: ", "")
-    hit = [x for x in csvs if kind in x["owns"]]
+    hit = [x for x in csvs if csv_owns(x, kind, group)]
     if hit:
         return "%s %s (%s)" % (hit[0]["name"], hit[0]["version"], hit[0]["namespace"])
     return "none"
@@ -5115,7 +7271,7 @@ def cmo_manager(cr, ns):
         ("evidence", why)])
 
 
-def owner_of_claim(pvc, ns, name, pods, s_owner, owner_cr, objs_for_git, wl, gaps):
+def owner_of_claim(pvc, ns, name, pods, s_owner, owner_cr, objs_for_git, wl, gaps, vm_running=False):
     """The columns that say who manages this claim."""
     def bare(why):
         return why[len("unknown: "):] if why.startswith("unknown: ") else why
@@ -5124,9 +7280,9 @@ def owner_of_claim(pvc, ns, name, pods, s_owner, owner_cr, objs_for_git, wl, gap
         unread = "could not follow the owner chain: %s" % gaps[0]
     elif s_owner is None and not R["pods"].ok:
         unread = bare(R["pods"].reason)
-    elif not pods and s_owner is None:
-        unread = "nothing mounts this claim and no StatefulSet template matches it"
-    # Our own resource is not an operator that manages the claim: the row is
+    elif not pods and s_owner is None and not owner_cr:
+        unread = holder_unread()
+    # The product's own resource is not an operator that manages the claim: the row is
     # still listed, but the owner columns do not name it (same rule as the
     # operator section, by kind AND group).
     if owner_cr and (owner_cr["kind"], owner_cr["group"]) == OUR_OWN:
@@ -5152,6 +7308,7 @@ def owner_of_claim(pvc, ns, name, pods, s_owner, owner_cr, objs_for_git, wl, gap
         operator, supported, olm = "unknown: %s" % bare(conv_why), "unknown", "unknown"
     else:
         operator, supported, olm = "none", "n/a", "n/a"
+    not_in_use = R["pods"].ok and not pods and s_owner is None and cr is None and unread is None
 
     real = [o for o in objs_for_git if o]
     own_only = len(real) == 1                     # only the claim itself was readable
@@ -5160,8 +7317,6 @@ def owner_of_claim(pvc, ns, name, pods, s_owner, owner_cr, objs_for_git, wl, gap
         gitops = "argocd:%s%s" % ((g.get("app_namespace") + "/") if g.get("app_namespace") else "", g["app"])
     elif g["manager"] in ("flux-kustomization", "flux-helmrelease"):
         gitops = "%s:%s%s" % (g["manager"], (g.get("app_namespace") + "/") if g.get("app_namespace") else "", g["app"])
-    elif g["manager"] == "argocd?":
-        gitops = "argocd?:%s (weak: only the app.kubernetes.io/instance label)" % g["app"]
     elif own_only and unread is not None:
         gitops = "unknown: %s" % unread
     else:
@@ -5171,7 +7326,11 @@ def owner_of_claim(pvc, ns, name, pods, s_owner, owner_cr, objs_for_git, wl, gap
         helm = ("unknown: %s" % unread) if (own_only and unread is not None) else "none"
 
     wkind = (wl or "").split("/")[0]
-    if cr is not None and supported == "yes":
+    if not_in_use:
+        route = "not in use now: no pod mounts it"
+    elif cr is not None and supported == "yes" and cr["kind"] == VM_KIND and not pods and not vm_running:
+        route = "tp auto (operator VirtualMachine, not running)"
+    elif cr is not None and supported == "yes":
         route = "tp auto (operator %s)" % cr["kind"]
     elif cr is not None and supported == "no":
         route = "no route: operator %s is not supported" % cr["kind"]
@@ -5266,12 +7425,27 @@ def node_stats(node):
 
 
 node_names = [meta(n).get("name") for n in L("nodes")]
+# Only the nodes that mount claims are asked, those with most first, up to a cap.
+STATS_CAP = 0 if os.environ.get("TP_ALL_NODES") == "true" else int(os.environ.get("TP_STATS_CAP", "100") or 100)
+_mounts = collections.Counter()
+for p in L("pods"):
+    where = (p.get("spec") or {}).get("nodeName")
+    if where and (p.get("status") or {}).get("phase") not in ("Succeeded", "Failed") \
+            and any(v.get("persistentVolumeClaim") for v in (p.get("spec") or {}).get("volumes") or []):
+        _mounts[where] += 1
+if R["pods"].ok:
+    MOUNTING = sorted((n for n in node_names if _mounts[n]), key=lambda n: (-_mounts[n], n))
+else:
+    MOUNTING = list(node_names)
+ASKED = MOUNTING[:STATS_CAP] if STATS_CAP else MOUNTING
+NOT_ASKED = set(MOUNTING) - set(ASKED)
 STATS, STATS_ERR = {}, {}
 used_by_claim = {}
-progress("%s get --raw /api/v1/nodes/<node>/proxy/stats/summary  (%d nodes)" % (K, len(node_names)))
-if node_names:
+progress("%s get --raw /api/v1/nodes/<node>/proxy/stats/summary  (%s)" % (K, "%d of %d nodes" % (len(ASKED), len(node_names))
+                                                                  if R["nodes"].status != "unknown" else "nodes not read"))
+if ASKED:
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        for node, data, err in pool.map(node_stats, node_names):
+        for node, data, err in pool.map(node_stats, ASKED):
             if data is None:
                 STATS_ERR[node] = err
                 continue
@@ -5283,14 +7457,16 @@ if node_names:
                         used_by_claim[(ref.get("namespace"), ref.get("name"))] = {
                             "used": vol.get("usedBytes"), "capacity": vol.get("capacityBytes"),
                             "inodes_used": vol.get("inodesUsed"), "inodes": vol.get("inodes"), "node": node}
+STATS_CAPPED = ("; %d of %d nodes that mount claims were asked, --all-nodes asks all" % (len(ASKED), len(MOUNTING))
+                if NOT_ASKED else "")
 if not node_names:
     stats_reason = R["nodes"].reason if not R["nodes"].ok else "unknown: no nodes listed"
     sec("node_stats", "%s get --raw /api/v1/nodes/<node>/proxy/stats/summary" % K, "unknown", stats_reason)
-elif STATS and len(STATS) == len(node_names):
-    sec("node_stats", "%s get --raw /api/v1/nodes/<node>/proxy/stats/summary" % K, "ok")
+elif len(STATS) == len(ASKED):
+    sec("node_stats", "%s get --raw /api/v1/nodes/<node>/proxy/stats/summary" % K, "ok", STATS_CAPPED.lstrip("; "))
 elif STATS:
     sec("node_stats", "%s get --raw /api/v1/nodes/<node>/proxy/stats/summary" % K, "ok",
-        "partial: %d of %d nodes answered; first error: %s" % (len(STATS), len(node_names), next(iter(STATS_ERR.values()))))
+        "partial: %d of %d nodes answered; first error: %s%s" % (len(STATS), len(ASKED), next(iter(STATS_ERR.values())), STATS_CAPPED))
 else:
     sec("node_stats", "%s get --raw /api/v1/nodes/<node>/proxy/stats/summary" % K, "unknown",
         next(iter(STATS_ERR.values()), "unknown: no node answered"))
@@ -5328,6 +7504,73 @@ def smb_kind(driver, pv=None, sc=None):
     return None
 
 
+MANAGER_IGNORE = ("kube-controller-manager", "kubelet", "kubectl", "kube-scheduler", "oc")
+
+
+def managers_of(o):
+    out = []
+    for f in meta(o).get("managedFields") or []:
+        if f.get("manager") and f["manager"] not in out:
+            out.append(f["manager"])
+    return out
+
+
+def template_spec(o):
+    spec = o.get("spec") or {}
+    if o.get("kind") == "CronJob":
+        spec = (spec.get("jobTemplate") or {}).get("spec") or {}
+    return ((spec.get("template") or {}).get("spec")) or {}
+
+
+def controller_of(kind, group, objs):
+    """The Deployment that reconciles an operator's custom resource, with how it
+    was found. An operator the product does not know is still named."""
+    deploys = L("deploy")
+
+    def row(d, how, certainty):
+        imgs = [c.get("image") or "" for c in template_spec(d).get("containers") or []]
+        return collections.OrderedDict([("namespace", meta(d).get("namespace")), ("deployment", meta(d).get("name")),
+                                        ("image", safe_url(imgs[0]) if imgs else None),
+                                        ("evidence", how), ("certainty", certainty)])
+
+    csv = next((x for x in csvs if csv_owns(x, kind, group)), None)
+    if csv:
+        for d in deploys:
+            ref = owner_of(d)
+            if ref and ref.get("kind") == "ClusterServiceVersion" and ref.get("name") == csv["name"]:
+                return row(d, "owned by ClusterServiceVersion %s" % csv["name"], "confirmed")
+    words = [m.lower() for o in objs if o for m in managers_of(o) if m not in MANAGER_IGNORE]
+    for d in deploys:
+        dname = (meta(d).get("name") or "").lower()
+        for w in words:
+            if w == dname or (len(w) > 5 and (w in dname or dname in w)):
+                return row(d, "field manager %s on the objects it writes" % w, "inferred")
+    stems = [group.split(".")[0].lower(), kind.lower()]
+    for d in deploys:
+        hay = " ".join([meta(d).get("name") or ""] + list(labels(d).values()) +
+                       [c.get("image", "").split("/")[-1] for c in template_spec(d).get("containers") or []]).lower()
+        if re.search(r"operator|controller|manager", hay) and any(len(x) > 3 and x in hay for x in stems):
+            return row(d, "name, label or image of the Deployment matches %s" % group, "inferred")
+    why = R["deploy"].reason if not R["deploy"].ok else "unknown: no Deployment or field manager points at it"
+    return collections.OrderedDict([("namespace", None), ("deployment", why), ("image", None),
+                                    ("evidence", "none"), ("certainty", "unknown")])
+
+
+def deployment_version(ctl):
+    """The version an operator's Deployment states: its version or chart label,
+    or the image tag."""
+    d = OBJ.get(("Deployment", ctl.get("namespace"), ctl.get("deployment")))
+    if d is None:
+        return None
+    for k in ("app.kubernetes.io/version", "helm.sh/chart"):
+        if labels(d).get(k):
+            return "%s (controller label %s)" % (labels(d)[k], k)
+    img = ctl.get("image") or ""
+    if ":" in img.rsplit("/", 1)[-1] and "@" not in img:
+        return "%s (controller image tag)" % img.rsplit(":", 1)[-1]
+    return None
+
+
 # ── 5. operators ─────────────────────────────────────────────────────────────
 # (SUPPORTED and SUP_KINDS are built above, in section 2: the owner chain stops
 # at the first kind of the catalogue.)
@@ -5339,14 +7582,22 @@ if R["crd"].ok:
         if len(f) >= 3 and f[0]:
             crds.append({"name": f[0], "group": f[1], "kind": f[2],
                          "versions": f[3].split() if len(f) > 3 else [],
-                         "version_label": f[4] if len(f) > 4 and f[4] else None})
+                         "version_label": f[4] if len(f) > 4 and f[4] else None,
+                         "scope": f[5] if len(f) > 5 else ""})
+if R["crd"].ok:
+    HAVE_VM = any(c["name"] == "virtualmachines.kubevirt.io" for c in crds)
 csvs = []
 if R["csv"].ok:
     for line in R["csv"].text.splitlines():
         f = line.split("\t")
         if len(f) >= 4 and f[1] and (len(f) < 5 or f[4] != "Copied"):
             csvs.append({"namespace": f[0], "name": f[1], "version": f[2], "phase": f[3],
-                         "owns": f[5].split() if len(f) > 5 else []})
+                         "owns": f[5].split() if len(f) > 5 else [],
+                         "groups": {n.split(".", 1)[1] for n in (f[6].split() if len(f) > 6 else []) if "." in n}})
+
+
+def csv_owns(x, kind, group):
+    return kind in x["owns"] and (not group or not x["groups"] or group in x["groups"])
 
 
 def supported_match(crd):
@@ -5370,12 +7621,16 @@ if R["crd"].ok:
         r = kget("op_cr_" + c["name"], c["name"],
                  jsonpath='jsonpath={range .items[*]}{.metadata.namespace}{"\\t"}{.metadata.name}{"\\n"}{end}',
                  label="get %s -A (names only)" % c["name"])
+        if r.status == "unknown":
+            CUSTOM_REFUSED.add(k)      # what its claims say without it carries that
         crs = [ln.split("\t") for ln in r.text.splitlines() if ln.strip()] if r.ok else None
-        csv_hit = [x for x in csvs if k in x["owns"]]
+        csv_hit = [x for x in csvs if csv_owns(x, k, c["group"])]
         if csv_hit:
             ver = "%s %s (OLM %s)" % (csv_hit[0]["name"], csv_hit[0]["version"], csv_hit[0]["phase"])
         elif c["version_label"]:
             ver = c["version_label"] + " (CRD label app.kubernetes.io/version)"
+        elif crs and deployment_version(controller_of(k, c["group"], [])):
+            ver = deployment_version(controller_of(k, c["group"], []))
         else:
             ver = "unknown: no OLM ClusterServiceVersion and no version label on the CRD"
         op_present.append({
@@ -5387,7 +7642,418 @@ if R["crd"].ok:
         })
         op_crd_names.append(c["name"])
 
+# ── 6a. what names each claim ────────────────────────────────────────────────
+APP_OF = {}          # (kind, namespace, name) -> (application namespace, name)
+APP_OBJ = {}
+for a in L("apps"):
+    ans, aname = key(a)
+    APP_OBJ[aname] = a
+    for res_ in (a.get("status") or {}).get("resources") or []:
+        APP_OF[(res_.get("kind"), res_.get("namespace"), res_.get("name"))] = (ans, aname)
+
+
+NAMED_BY_TEMPLATE = collections.defaultdict(list)
+for rname in ("deploy", "sts", "ds", "cronjob", "job", "rs", "dc", "rc"):
+    for o in L(rname):
+        if rname in ("job", "rs", "rc") and owner_of(o):
+            continue          # the CronJob or Deployment above it names it
+        for v in template_spec(o).get("volumes") or []:
+            c = (v.get("persistentVolumeClaim") or {}).get("claimName")
+            if c:
+                NAMED_BY_TEMPLATE[(meta(o).get("namespace"), c)].append(o)
+
+
+def vmis_of(ns):
+    if not HAVE_VM:
+        return {}
+    kind = "VirtualMachineInstance"
+    custom_owner({"kind": kind, "apiVersion": VM_GROUP + "/v1", "name": ""}, ns)
+    return CUSTOM_OBJ.get((kind, VM_GROUP, ns)) or {}
+
+
+def volume_names(spec):
+    out = set()
+    for v in (spec or {}).get("volumes") or []:
+        for n in ((v.get("persistentVolumeClaim") or {}).get("claimName"), (v.get("dataVolume") or {}).get("name")):
+            if n:
+                out.add(n)
+    return out
+
+
+def vm_on(vm):
+    """Whether the machine has a live instance, whatever its run strategy says."""
+    if vm is None:
+        return False
+    vmi = vmis_of(meta(vm).get("namespace")).get(meta(vm).get("name"))
+    return vmi is not None and (vmi.get("status") or {}).get("phase") not in ("Succeeded", "Failed")
+
+
+def vm_use(ns, name):
+    """(VM whose current spec names the claim, running instance that uses it)."""
+    named = next((v for n, v in sorted(vms_of(ns).items())
+                  if name in volume_names(((v.get("spec") or {}).get("template") or {}).get("spec"))), None)
+    used = next((v for n, v in sorted(vmis_of(ns).items()) if name in volume_names(v.get("spec"))), None)
+    return named, used
+
+
+def dv_vm(pvc, ns):
+    """The VirtualMachine owning the DataVolume of a claim, or None."""
+    for ref in meta(pvc).get("ownerReferences") or []:
+        if ref.get("kind") != "DataVolume":
+            continue
+        dv = custom_owner(ref, ns)
+        up = owner_of(dv) if dv else None
+        if up and up.get("kind") == VM_KIND:
+            return vms_of(ns).get(up.get("name"))
+    return None
+
+
+HOLDER_READS = (("pods", "pods"), ("deploy", "Deployments"), ("sts", "StatefulSets"), ("ds", "DaemonSets"),
+                ("job", "Jobs"), ("cronjob", "CronJobs"), ("crd", "CustomResourceDefinitions"),
+                ("dc", "DeploymentConfigs"), ("rc", "ReplicationControllers"))
+CR_UNREAD = []
+
+
+TYPES_UNLISTED = None
+
+
+ENV_UNREAD = []
+
+
+def holder_unread():
+    """What could not be read among the places that could name a claim, or None."""
+    bad = [label for k, label in HOLDER_READS if R[k].status == "unknown"]
+    if HAVE_VM and CUSTOM_REFUSED & {VM_KIND, "VirtualMachineInstance"}:
+        bad.append("VirtualMachines")
+    if CR_UNREAD:
+        bad.append("%d custom resource type(s)" % len(CR_UNREAD))
+    if TYPES_UNLISTED:
+        bad.append(TYPES_UNLISTED)
+    if ENV_UNREAD:
+        bad.append("environment values")
+    return ("%s could not be read" % ", ".join(bad)) if bad else None
+
+
+# Groups whose resources record a claim without owning the application.
+# Tools that read a claim (back it up, replicate it) do not own it.
+READER_GROUPS = ("volsync.backube", "velero.io", "protect.trident.netapp.io")
+SOURCE_PATH = re.compile(r"(^|\.)(source|sources|dataSource|dataSourceRef|sourceRef)(\.|$)|[sS]ourcePVC")
+NOT_AN_OWNER_GROUP = ("volsync.backube",
+                      "kubevirt.io", "snapshot.kubevirt.io", "clone.kubevirt.io", "migrations.kubevirt.io",
+                      "trident.netapp.io", "protect.trident.netapp.io", "snapshot.storage.k8s.io",
+                      "velero.io", "metrics.k8s.io", "groupsnapshot.storage.k8s.io")
+CLAIM_KEY = re.compile(r"claim|pvc", re.I)
+
+# A resource that names a claim can start a workload on it, or only records or
+# copies it. A group this list does not know can start one.
+# Trident's records keep the name a volume was provisioned with, not the claim's
+# name today: they can point at another claim, so they are not searched.
+# Nor are OLM's own objects: a catalogue of what can be installed, in prose.
+NAMES_NOTHING = ("trident.netapp.io", "operators.coreos.com", "packages.operators.coreos.com")
+STORAGE_GROUPS = ("snapshot.storage.k8s.io", "groupsnapshot.storage.k8s.io", "longhorn.io",
+                  "ceph.rook.io", "cdi.kubevirt.io")
+BUILT_IN_GROUPS = ("", "apps", "batch", "apps.openshift.io", "autoscaling", "policy", "rbac.authorization.k8s.io",
+                   "authorization.openshift.io", "networking.k8s.io", "discovery.k8s.io", "events.k8s.io",
+                   "coordination.k8s.io", "storage.k8s.io", "scheduling.k8s.io", "authorization.k8s.io",
+                   "certificates.k8s.io", "node.k8s.io", "admissionregistration.k8s.io", "apiregistration.k8s.io",
+                   "apiextensions.k8s.io", "flowcontrol.apiserver.k8s.io")
+STARTERS = ("pod", "deployment", "statefulset", "daemonset", "replicaset", "replicationcontroller", "job", "cronjob",
+            "deploymentconfig", "virtualmachine", "virtualmachineinstance")
+
+
+def record_kind(kind, group):
+    """None when it can start a workload, else what kind of record it is."""
+    kind, group = kind.lower().rstrip("s"), group or ""
+    if kind in STARTERS and group in BUILT_IN_GROUPS + ("kubevirt.io",):
+        return None
+    if "csi" in group.split(".") or any(group == g or group.endswith("." + g) for g in STORAGE_GROUPS):
+        return "storage record"
+    if group in BUILT_IN_GROUPS or group in READER_GROUPS or group in NOT_AN_OWNER_GROUP:
+        return "record"
+    return None
+
+
+def cluster_claim_refs(node, path, loose, hits):
+    """A cluster-scoped object names a claim only together with its namespace:
+    under each mapping that carries one, the claim fields of that namespace."""
+    if isinstance(node, dict):
+        ns = next((node[k] for k in ("namespace", "claimNamespace", "pvcNamespace")
+                   if isinstance(node.get(k), str)), None)
+        if ns in loose:
+            found = []
+            claim_refs(node, path, loose[ns], found)
+            hits.extend((ns, claim, field) for claim, field in found)
+            return
+        for k, v in node.items():
+            cluster_claim_refs(v, path + [str(k)], loose, hits)
+    elif isinstance(node, list):
+        for v in node:
+            cluster_claim_refs(v, path, loose, hits)
+
+
+# A custom resource can name a claim in any field and in any shape: a plain
+# name, `ns/name`, `pvc://name/path`, an argument, a manifest inside a text.
+# Who owns a claim is still decided by the claim fields below. This only stops a
+# claim from being given no owner.
+# A name counts as the whole value of a field, or as a delimited part of a text
+# with no spaces. A word inside any other text, or a part of a path, is only
+# reported as found there: no format of a text is guessed. `pvc://name/...` and
+# `namespace/name` are not paths.
+NAME_PART = re.compile(r"[^A-Za-z0-9._-]+")
+CHUNK_END = re.compile(r"[^A-Za-z0-9._:/-]+")
+PVC_URI = re.compile(r"pvc://([A-Za-z0-9._-]+)(?:/|$)")
+NAMESPACE_NAMES = set(key(o)[1] for o in L("namespaces")) | set(key(o)[0] for o in L("pvc"))
+
+
+def names_of_value(text):
+    """(names a text with no spaces says, names that are only parts of a path)."""
+    said, path = [], []
+    for chunk in CHUNK_END.split(text):
+        if "/" not in chunk:
+            said += NAME_PART.split(chunk)
+            continue
+        uri, pair = PVC_URI.match(chunk), chunk.split("/")
+        if uri:
+            said.append(uri.group(1))
+            path += NAME_PART.split(chunk[uri.end():])
+        elif len(pair) == 2 and pair[0] in NAMESPACE_NAMES:
+            said += pair
+        else:
+            path += NAME_PART.split(chunk)
+    return said, path
+# Written for a person, or a copy of another object: not searched.
+PROSE_KEYS = ("description", "displayname", "message", "reason", "icon", "documentation")
+COPIED_KEYS = ("last-applied", "alm-examples")
+
+
+def names_said(node, out, words, path=""):
+    """{name: where it is written first}: `out` for what a value says by itself,
+    `words` for what only appears inside a text with spaces or lines."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            key_ = str(k)
+            if key_ == "managedFields" or key_.lower() in PROSE_KEYS or any(c in key_ for c in COPIED_KEYS):
+                continue
+            names_said(v, out, words, "%s.%s" % (path, key_) if path else key_)
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            names_said(v, out, words, "%s[%d]" % (path, i))
+    elif isinstance(node, str):
+        text = node.strip()
+        said, rest = ([], NAME_PART.split(text)) if re.search(r"\s", text) else names_of_value(text)
+        for found, names in ((out, said), (words, rest)):
+            for name_ in names:
+                if name_.strip("."):
+                    found.setdefault(name_.strip("."), path)
+
+
+def names_of_object(o, kind):
+    """(values, words, status) of an object, without what only says which object
+    it is. A DataVolume is the exception: its own name, and the claim its status
+    names, are its claim. `status` is what only the status writes."""
+    own = ("namespace", "uid", "selfLink", "resourceVersion", "generateName")
+    if kind != "DataVolume":
+        own += ("name",)
+    body = dict((k, v) for k, v in o.items() if k not in ("apiVersion", "kind"))
+    if isinstance(body.get("metadata"), dict):
+        body["metadata"] = dict((k, v) for k, v in body["metadata"].items() if k not in own)
+    status = body.pop("status", None)
+    out, words, then = {}, {}, {}
+    names_said(body, out, words)
+    names_said(status, then, then, "status")
+    if kind == "DataVolume" and isinstance(status, dict) and status.get("claimName") in then:
+        out.setdefault(status["claimName"], "status.claimName")
+    only = dict((n, at) for n, at in then.items() if n not in out and n not in words)
+    return out, words, only
+
+
+def claim_refs(node, path, wanted, hits):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            claim_refs(v, path + [str(k)], wanted, hits)
+    elif isinstance(node, list):
+        for v in node:
+            claim_refs(v, path, wanted, hits)
+    elif isinstance(node, str) and node in wanted:
+        joined = ".".join(path)
+        if (CLAIM_KEY.search(joined) or joined.endswith("dataVolume.name")) and not SOURCE_PATH.search(joined):
+            hits.append((node, joined))
+
+
+# Custom resources are read only when some claim has no holder yet, once per
+# CRD, and only the field path that names a claim is kept.
+CR_NAMES = collections.defaultdict(list)   # (ns, claim) -> [(kind, group, name, field)]
+_loose = collections.defaultdict(set)
+for pvc in L("pvc"):
+    ns, name = key(pvc)
+    if (ns, name) in pod_claims or sts_for_claim(ns, name) is not None or (ns, name) in NAMED_BY_TEMPLATE \
+            or owner_of(pvc) or any(vm_use(ns, name)):
+        continue
+    _loose[ns].add(name)
+# Every namespaced type of the cluster is read, whatever its domain or whoever
+# makes it: who names a claim cannot be told from the name of a type. The only
+# types left out are these, by name.
+NEVER_READ = collections.OrderedDict([("secrets", "their contents are never read"),
+                                      ("configmaps", "their contents are never read")])
+# Read in their own section, with more care than a search for a name.
+READ_ELSEWHERE = {"pods", "persistentvolumeclaims", "persistentvolumes", "events", "events.events.k8s.io",
+                  "deployments.apps", "statefulsets.apps", "daemonsets.apps", "replicasets.apps", "jobs.batch",
+                  "cronjobs.batch", "replicationcontrollers", "deploymentconfigs.apps.openshift.io"}
+READ_BY = collections.defaultdict(set)      # (ns, claim) -> {"Kind/name"} that name it, owner or not
+NAMER_GROUP = collections.defaultdict(set)  # "Kind/name" -> the API groups it was read in
+NAMED_AT = {}                               # (ns, claim, "Kind/name") -> the field that says it
+TEXT_AT = collections.defaultdict(set)      # (ns, claim) -> "Kind/name (group) in field" of a text holding the word
+SEARCHED = collections.OrderedDict([("namespaced custom resource types", 0), ("cluster-scoped custom resource types", 0),
+                                    ("other API resource types", 0)])
+TYPES_UNLISTED = None
+# The claims that could be left with no owner: those with no known holder, and the
+# disks of a DataVolume, whose own DataVolume is not somebody else naming them.
+_doubt = collections.defaultdict(set)       # ns -> {claim}
+def note_names(ns, name, kind_, group_, where, words, labelled=(), past=None):
+    """What one resource names: by a value (READ_BY), or only inside a text (TEXT_AT)."""
+    namer = "%s/%s" % (kind_, name)
+    said = set(where)
+    if record_kind(kind_, group_) is None:           # a record uses nothing, whatever its text says
+        for claim_ns in (said | set(words) | {ns}) & set(_doubt):
+            meant = (said | set(words)) & _doubt[claim_ns]
+            if claim_ns == ns:
+                meant -= set(labelled)
+            for claim in meant:
+                by_value = claim in said and (claim_ns == ns or claim_ns in said)
+                if not by_value and OWN_REFERENCE.get((claim_ns, claim)) != namer:
+                    TEXT_AT[(claim_ns, claim)].add((0, "%s%s in %s" % (
+                        namer, "" if group_ in CORE_GROUPS else " (%s)" % group_, words.get(claim) or where.get(claim))))
+        past = past or {}
+        for claim_ns in (said | set(words) | set(past) | {ns}) & set(_doubt):
+            for claim in set(past) & _doubt[claim_ns]:
+                if OWN_REFERENCE.get((claim_ns, claim)) != namer:
+                    TEXT_AT[(claim_ns, claim)].add((1, "%s%s in %s" % (
+                        namer, "" if group_ in CORE_GROUPS else " (%s)" % group_, past[claim])))
+    # A resource names a claim of its own namespace, or of one it names.
+    for claim_ns in (said | {ns}) & set(_doubt):
+        meant = said & _doubt[claim_ns]
+        if claim_ns == ns:
+            meant = meant | set(labelled)
+        for claim in meant:
+            if OWN_REFERENCE.get((claim_ns, claim)) != namer:
+                READ_BY[(claim_ns, claim)].add(namer)
+                NAMER_GROUP[namer].add(group_)
+                NAMED_AT[(claim_ns, claim, namer)] = where.get(claim, "metadata.name, the value of a label of the claim")
+
+
+OWN_REFERENCE, LABELLED = {}, collections.defaultdict(set)
+for pvc in L("pvc"):
+    ns, name = key(pvc)
+    owner_ = owner_of(pvc) or {}
+    if name in _loose.get(ns, ()) or owner_.get("kind") == "DataVolume":
+        _doubt[ns].add(name)
+        if owner_:
+            OWN_REFERENCE[(ns, name)] = "%s/%s" % (owner_.get("kind"), owner_.get("name"))
+        for value in (meta(pvc).get("labels") or {}).values():
+            LABELLED[(ns, str(value))].add(name)        # (namespace, label value) -> claims
+if (_loose or _doubt) and R["crd"].ok:
+    to_read = [(c["name"], c["kind"], c["group"], c.get("scope") == "Cluster", True) for c in crds]
+    rc, out, err = kc(["api-resources", "--namespaced=true", "--verbs=list", "-o", "name"], READ_TIMEOUT)
+    if rc != 0:
+        TYPES_UNLISTED = "the list of resource types (%s)" % explain(err, "api-resources", READ_TIMEOUT)
+    else:
+        known_ = set(c["name"] for c in crds)
+        for name_ in out.split():
+            if name_ not in known_ and name_ not in READ_ELSEWHERE and name_ not in NEVER_READ:
+                plural_, _dot, group_ = name_.partition(".")
+                to_read.append((name_, plural_, group_, False, False))
+    for type_name, kind_, group_, cluster_wide, custom in to_read:
+        if type_name in NEVER_READ or type_name in READ_ELSEWHERE or group_ in NAMES_NOTHING:
+            continue
+        res = kget("cr_" + type_name, type_name, label="get %s -A (which of them names a claim)" % type_name)
+        if res.status == "unknown":
+            CR_UNREAD.append(type_name)
+            continue
+        SEARCHED["other API resource types" if not custom else "cluster-scoped custom resource types"
+                 if cluster_wide else "namespaced custom resource types"] += 1
+        for o in res.items:
+            ns, name = key(o)
+            where, words, past = names_of_object(o, kind_)
+            note_names(ns, name, kind_, group_, where, words, LABELLED.get((ns, name), set()), past)
+            if cluster_wide:
+                found = []
+                cluster_claim_refs(o.get("spec") or {}, ["spec"], _loose, found)
+                hits_ = [(claim_ns, claim, field) for claim_ns, claim, field in found]
+            elif ns in _loose:
+                hits = []
+                claim_refs(o.get("spec") or {}, ["spec"], _loose[ns], hits)
+                claim_refs(o.get("template") or {}, ["template"], _loose[ns], hits)
+                # A status records what happened (a volume migration keeps the old
+                # source claim there), never what is used. The exception is the
+                # field that names the CURRENT claim of its kind.
+                if (kind_, group_) == ("DataVolume", "cdi.kubevirt.io"):
+                    current = (o.get("status") or {}).get("claimName")
+                    if current in _loose[ns]:
+                        hits.append((current, "status.claimName"))
+                hits_ = [(ns, claim, field) for claim, field in hits]
+            else:
+                continue
+            for claim_ns, claim, field in hits_:
+                if group_ in NOT_AN_OWNER_GROUP:
+                    READ_BY[(claim_ns, claim)].add("%s/%s" % (kind_, name))
+                    NAMER_GROUP["%s/%s" % (kind_, name)].add(group_)
+                else:
+                    CR_NAMES[(claim_ns, claim)].append((kind_, group_, name, field, owner_of(o)))
+
+# A workload that was read names a claim too: in its command, its arguments,
+# its environment or the annotations of its template. No further read.
+
+
+def said_by_template(meta_, spec_, at):
+    """(values, words) of one pod template or pod: {name: field}."""
+    out, words = {}, {}
+    names_said(meta_.get("annotations") or {}, out, words, at + "metadata.annotations")
+    for field in ("containers", "initContainers"):
+        for i, c in enumerate((spec_ or {}).get(field) or []):
+            where = "%sspec.%s[%d]." % (at, field, i)
+            for part in ("command", "args"):
+                names_said(c.get(part) or [], out, words, where + part)
+            for j, e in enumerate(c.get("env") or []):
+                if isinstance(e, dict) and isinstance(e.get("value"), str):
+                    names_said(e["value"], out, words, "%senv[%d].value" % (where, j))
+            for hit in c.get("envNames") or []:
+                (out if hit["whole"] else words).setdefault(hit["name"], "%senv[%d].value" % (where, hit["at"]))
+            if c.get("envSkipped") and not ENV_UNREAD:
+                ENV_UNREAD.append(True)
+    return out, words
+
+
+def note_workloads():
+    for kind_, group_, rname in (("Deployment", "apps", "deploy"), ("StatefulSet", "apps", "sts"),
+                                 ("DaemonSet", "apps", "ds"), ("ReplicaSet", "apps", "rs"), ("Job", "batch", "job"),
+                                 ("CronJob", "batch", "cronjob"), ("ReplicationController", "", "rc"),
+                                 ("DeploymentConfig", "apps.openshift.io", "dc"), ("Pod", "", "pods")):
+        for o in L(rname):
+            ns, name = key(o)
+            # Said once: what a counted workload owns is that workload's template.
+            owner_ = owner_of(o)
+            if owner_ and (owner_.get("kind"), ns, owner_.get("name")) in OBJ:
+                continue
+            spec_ = o.get("spec") or {}
+            if kind_ == "Pod":
+                if (o.get("status") or {}).get("phase") in ("Succeeded", "Failed"):
+                    continue
+                where, words = said_by_template(meta(o), spec_, "")
+            else:
+                at = "spec.template."
+                if kind_ == "CronJob":
+                    spec_, at = (spec_.get("jobTemplate") or {}).get("spec") or {}, "spec.jobTemplate.spec.template."
+                tmpl = spec_.get("template") or {}
+                where, words = said_by_template(meta(tmpl), tmpl.get("spec"), at)
+                # Its own annotations were read as well.
+                names_said(meta(o).get("annotations") or {}, where, words, "metadata.annotations")
+            note_names(ns, name, kind_, group_, where, words)
+
+
+note_workloads()
+
 # ── 6. PVC rows ─────────────────────────────────────────────────────────────
+NO_SC_STATIC = "static PV (no StorageClass)"
 ARGO_PRESENT = R["apps"].ok and bool(R["apps"].items)
 unsupported_owners = collections.OrderedDict()   # "Kind.group" -> {pvcs, namespaces}
 rows = []
@@ -5404,7 +8070,9 @@ for pvc in L("pvc"):
     sc = SC.get(scn)
     req = qty(((spec.get("resources") or {}).get("requests") or {}).get("storage"))
     cap = qty((st.get("capacity") or {}).get("storage"))
-    pods = pod_claims.get((ns, name), [])
+    # An application's pod first: a mover of a backup tool only reads the claim.
+    pods = sorted(pod_claims.get((ns, name), []), key=lambda x: bool(
+        labels(x).get("app") == "pvc-migration" or labels(x).get("app.kubernetes.io/created-by") == "volsync"))
     mounted_by, chains, images, kinds, owner_cr, wl = [], [], [], [], None, None
     objs_for_git = [pvc]
     gaps = []
@@ -5419,8 +8087,8 @@ for pvc in L("pvc"):
         for c in ch:
             if c["kind"] in WORKLOAD_KINDS and wl is None:
                 wl = "%s/%s" % (c["kind"], c["name"])
-            if c["group"] not in CORE_GROUPS and (owner_cr is None or (
-                    owner_cr["kind"] not in SUP_KINDS and c["kind"] in SUP_KINDS)):
+            if c["group"] not in CORE_GROUPS and c["group"] not in ("volsync.backube",) and (owner_cr is None or (
+                    not kind_is_supported(owner_cr["kind"], owner_cr["group"]) and kind_is_supported(c["kind"], c["group"]))):
                 owner_cr = {"kind": c["kind"], "group": c["group"], "name": c["name"]}
             kinds.append(c["kind"])
         objs_for_git += [pi["last"], p]
@@ -5428,7 +8096,9 @@ for pvc in L("pvc"):
     if not pods:
         s_owner = sts_for_claim(ns, name)
         if s_owner is not None:
-            wl = "StatefulSet/%s (claim of its volumeClaimTemplates; no pod mounts it now)" % meta(s_owner).get("name")
+            wl = "StatefulSet/%s (claim of its volumeClaimTemplates; %s)" % (
+                meta(s_owner).get("name"), "unknown whether a pod mounts it" if R["pods"].status == "unknown"
+                else "no pod mounts it now")
             ch2, last2 = chain_of(s_owner)
             if GAPS.get(id(s_owner)):
                 gaps.append(GAPS[id(s_owner)])
@@ -5440,13 +8110,65 @@ for pvc in L("pvc"):
             objs_for_git += [s_owner, last2]
     if wl is None and mounted_by:
         wl = mounted_by[0]["controller"]
-    # Ours is excluded by the same kind AND group the operator section uses
+    t_owner, vm_note = None, None
+    vm_named, vm_used = vm_use(ns, name)
+    vm = vm_named
+    if vm_used is not None and vm is None:
+        vm = vms_of(ns).get(meta(vm_used).get("name"))
+        if vm is not None:
+            vm_note = "the running instance uses it, the VirtualMachine spec no longer names it"
+    elif vm_used is None and vm_on(vm_named):
+        vm_note = "the VirtualMachine spec names it, the running instance does not use it"
+    vm_running = vm_on(vm)
+    if vm is not None:
+        objs_for_git.append(vm)
+        if owner_cr is None or owner_cr["kind"] not in SUP_KINDS:
+            owner_cr = {"kind": VM_KIND, "group": VM_GROUP, "name": meta(vm).get("name")}
+            kinds.append(VM_KIND)
+        if not pods:
+            wl = "VirtualMachine/%s (%s)" % (meta(vm).get("name"), "running" if vm_running else "not running")
+    elif not pods and s_owner is None and R["pods"].ok:
+        # With the pod list unread a template settles nothing: whatever mounts
+        # the claim now may be something else.
+        named = NAMED_BY_TEMPLATE.get((ns, name))
+        if named:
+            t_owner = named[0]
+            wl = "%s/%s" % (t_owner.get("kind"), meta(t_owner).get("name"))
+            ch2, last2 = chain_of(t_owner)
+            if GAPS.get(id(t_owner)):
+                gaps.append(GAPS[id(t_owner)])
+            for c in ch2:
+                if c["group"] not in CORE_GROUPS and (owner_cr is None or c["kind"] in SUP_KINDS):
+                    owner_cr = {"kind": c["kind"], "group": c["group"], "name": c["name"]}
+                kinds.append(c["kind"])
+            objs_for_git += [t_owner, last2]
+    old_vm = dv_vm(pvc, ns) if vm is None else None
+    for ref in meta(pvc).get("ownerReferences") or []:
+        if ref.get("kind") == "DataVolume":
+            dv = custom_owner(ref, ns)
+            if dv:
+                objs_for_git.insert(1, dv)
+    # The product's own is excluded by the same kind AND group the operator section uses
     # (TP_OUR_OWN_KIND / TP_OUR_OWN_GROUP, defined once at the top of the script).
     if owner_cr and owner_cr["kind"] not in SUP_KINDS and owner_cr["kind"] != "VirtualMachineInstance" \
             and (owner_cr["kind"], owner_cr["group"]) != OUR_OWN:
         un = unsupported_owners.setdefault("%s.%s" % (owner_cr["kind"], owner_cr["group"]), {"claims": 0, "namespaces": set()})
         un["claims"] += 1
         un["namespaces"].add(ns)
+    named_cr = CR_NAMES.get((ns, name))
+    if named_cr and owner_cr is None and not pods and s_owner is None and t_owner is None:
+        kind_, grp_, cname_, _field, _up = named_cr[0]
+        owner_cr = {"kind": kind_, "group": grp_, "name": cname_}
+        wl = "%s/%s" % (kind_, cname_)
+    # Nothing mounts it and nothing names it: the operator's own labels on the
+    # claim still say whose it is (a stopped or hibernated database).
+    if owner_cr is None and not pods and s_owner is None and t_owner is None and not meta(pvc).get("ownerReferences"):
+        found, why = conv_operator(ns, [pvc], OWN_CONV + CLAIM_CONV)
+        if found:
+            owner_cr = {"kind": found["kind"], "group": found["group"], "name": found["name"]}
+            wl = "%s/%s" % (found["kind"], found["name"])
+        elif why:
+            gaps.append(why.replace("unknown: ", ""))
     ocr = pvc.get("metadata", {}).get("ownerReferences") or []
     for ref in ocr:
         if group_of(ref.get("apiVersion")) not in CORE_GROUPS and owner_cr is None:
@@ -5460,6 +8182,9 @@ for pvc in L("pvc"):
         used, used_src = stat["used"], "kubelet stats/summary (node %s)" % stat["node"]
     elif STATS_WHY:
         used, used_src = STATS_WHY, None
+    elif pods and all((p.get("spec") or {}).get("nodeName") in NOT_ASKED for p in pods):
+        used, used_src = "unknown: the node was not asked (%d of %d nodes with mounted claims, --all-nodes asks all)" % (
+            len(ASKED), len(MOUNTING)), None
     elif not pods:
         used, used_src = "unknown: not mounted by any live pod, kubelet reports nothing for it", None
     else:
@@ -5482,17 +8207,22 @@ for pvc in L("pvc"):
         reasons.append("raw block volume")
     if any(k in ("VirtualMachine", "VirtualMachineInstance") for k in kinds):
         reasons.append("virtual machine disk (large files rewritten in place)")
-    if isinstance(used, (int, float)) and used >= TIB and reasons:
-        reasons.append("holds %s used" % human(used))
+    if req is not None and req >= TIB and reasons:
+        reasons.append("%s provisioned" % human(req))
     driver = pv_driver(pv) or (sc or {}).get("provisioner") or ((pvc.get("metadata") or {}).get("annotations") or {}).get("volume.beta.kubernetes.io/storage-provisioner")
     smb = smb_kind(driver, pv, sc) or smb_kind((sc or {}).get("provisioner"), pv, sc)
-    owner = owner_of_claim(pvc, ns, name, pods, s_owner, owner_cr, objs_for_git, wl, gaps)
+    owner = owner_of_claim(pvc, ns, name, pods, s_owner if s_owner is not None else t_owner,
+                           owner_cr, objs_for_git, wl, gaps, vm_running)
+    block = spec.get("volumeMode") == "Block"
+    if block:
+        used, used_src = "unknown: not measurable from the kubelet (raw block volume)", None
     row = collections.OrderedDict([
         ("namespace", ns), ("name", name), ("phase", st.get("phase")),
         ("requested_bytes", req if req is not None else "unknown: no storage request"),
         ("capacity_bytes", cap if cap is not None else "unknown: not bound"),
         ("used_bytes", used), ("used_source", used_src),
-        ("storage_class", scn or "unknown: none"), ("provisioner", (sc or {}).get("provisioner") or driver or "unknown"),
+        ("used_note", "occupied after storage efficiency, the copy may move more. Informational, not used for sizing"),
+        ("storage_class", scn or (NO_SC_STATIC if volname else "unknown: none")), ("provisioner", (sc or {}).get("provisioner") or driver or "unknown"),
         ("access_modes", spec.get("accessModes") or []), ("volume_mode", spec.get("volumeMode") or "Filesystem"),
         ("volume", volname or None),
         ("reclaim_policy", ((pv or {}).get("spec") or {}).get("persistentVolumeReclaimPolicy") or ("unknown: no PV" if volname else "unknown: not bound")),
@@ -5506,14 +8236,1100 @@ for pvc in L("pvc"):
         ("smb", smb), ("images", sorted({i for i in images if i})[:6]),
     ])
     row["_pods"] = pods
+    if block:
+        row["inodes_used"] = row["inodes_source"] = None
+        row["inodes_used"] = "unknown: not measurable from the kubelet (raw block volume)"
+    row["_ex"] = {"pvc": pvc, "sts": s_owner, "cr": owner_cr, "gaps": gaps, "tmpl": t_owner,
+                  "vm": vm, "vm_running": vm_running, "vm_note": vm_note, "old_vm": old_vm,
+                  "conv": owner["operator"]}
     rows.append(row)
+
+
+# ── 6b. every claim explained: who created it, what it is, what controls it ──
+# One conclusion per claim with the data it rests on. `confirmed` is a field of
+# an object that says it (ownerReference, volume of a template, a custom
+# resource that names the claim). `inferred` is a name or a label. `unknown`
+# is a read that failed. "not in use now" is only said when every place that could
+# name the claim was read.
+EV_BY_CLAIM = collections.defaultdict(list)
+for e in L("events"):
+    io = e.get("involvedObject") or e.get("regarding") or {}
+    if io.get("kind") == "PersistentVolumeClaim":
+        EV_BY_CLAIM[(io.get("namespace"), io.get("name"))].append(
+            "event %s from %s" % (e.get("reason"), (e.get("source") or {}).get("component") or e.get("reportingComponent") or "unknown"))
+
+
+CRD_BY_KIND = {(c["kind"], c["group"]): c for c in crds}
+CONTROLLER_CACHE = {}
+
+
+def operator_detail(kind, group, cr_name, ns, objs):
+    crd = CRD_BY_KIND.get((kind, group))
+    ck = (kind, group)
+    if ck not in CONTROLLER_CACHE:
+        CONTROLLER_CACHE[ck] = controller_of(kind, group, objs)
+    ctl = CONTROLLER_CACHE[ck]
+    csv = next((x for x in csvs if csv_owns(x, kind, group)), None)
+    img = ctl.get("image") or ""
+    tag = img.rsplit(":", 1)[-1] if ":" in img.rsplit("/", 1)[-1] else None
+    if csv:
+        version = "%s (OLM %s)" % (csv["version"], csv["name"])
+    elif crd and crd["version_label"]:
+        version = "%s (CRD label app.kubernetes.io/version)" % crd["version_label"]
+    elif deployment_version(ctl):
+        version = deployment_version(ctl)
+    else:
+        version = "unknown: no ClusterServiceVersion, version label or image tag"
+    return collections.OrderedDict([
+        ("crd", crd["name"] if crd else "unknown: CRD list not read or no such CRD"),
+        ("group", group), ("kind", kind), ("cr", "%s/%s" % (ns, cr_name)),
+        ("api_versions", crd["versions"] if crd else []), ("supported", kind_is_supported(kind, group)),
+        ("operator_version", "%s (unknown: ClusterServiceVersions not read)" % version
+         if R["csv"].status == "unknown" and not str(version).startswith("unknown") else version), ("controller", ctl)])
+
+
+HOLDER_READS = (("pods", "pods"), ("deploy", "Deployments"), ("sts", "StatefulSets"), ("ds", "DaemonSets"),
+                ("job", "Jobs"), ("cronjob", "CronJobs"), ("crd", "CustomResourceDefinitions"),
+                ("dc", "DeploymentConfigs"), ("rc", "ReplicationControllers"))
+
+
+def created_by(pvc, s_owner):
+    """(who, evidence)"""
+    ref = owner_of(pvc)
+    if ref:
+        return "%s/%s" % (ref.get("kind"), ref.get("name")), "ownerReference on the claim"
+    a, lab, mgr = annos(pvc), labels(pvc), managers_of(pvc)
+    if s_owner is not None:
+        return ("StatefulSet controller, from a volumeClaimTemplate of %s" % meta(s_owner).get("name"),
+                "claim name <template>-<statefulset>-<ordinal>")
+    if a.get("meta.helm.sh/release-name"):
+        return "Helm release %s" % a["meta.helm.sh/release-name"], "annotation meta.helm.sh/release-name"
+    if a.get("argocd.argoproj.io/tracking-id"):
+        return "Argo CD application %s" % a["argocd.argoproj.io/tracking-id"].split(":")[0], "annotation argocd.argoproj.io/tracking-id"
+    if lab.get("velero.io/restore-name"):
+        return "Velero restore %s" % lab["velero.io/restore-name"], "label velero.io/restore-name"
+    hand = [m for m in mgr if m not in ("kube-controller-manager", "kubelet", "kube-scheduler")]
+    if hand:
+        how = {"kubectl": "a person or a script with kubectl", "oc": "a person or a script with oc"}
+        first = hand[0]
+        return (next((v for k, v in how.items() if first.startswith(k)), first),
+                "managedFields manager %s" % ", ".join(hand[:3]))
+    return "unknown: the claim carries no ownerReference, tool annotation or field manager", "none"
+
+
+def stale_vm(r):
+    """The VirtualMachine that owns a claim and neither names it nor mounts it,
+    or None. With a machine list refused nobody can tell."""
+    ex = r["_ex"]
+    if r["_pods"] or ex["vm"] is not None or CUSTOM_REFUSED & {VM_KIND, "VirtualMachineInstance"}:
+        return None
+    return next((x.get("name") for x in meta(ex["pvc"]).get("ownerReferences") or [] if x.get("kind") == VM_KIND), None)
+
+
+def explain_claim(r):
+    ns, name = r["namespace"], r["name"]
+    ex, pods = r["_ex"], r["_pods"]
+    pvc, s_owner = ex["pvc"], ex["sts"]
+    evidence, certainty, idle_dv = [], "confirmed", False
+    chain = []          # top first: [{kind, name}]
+    workload, state = None, None
+    named = [ex["tmpl"]] if ex["tmpl"] is not None else []
+    who, who_ev = created_by(pvc, s_owner)
+    objs = [pvc]
+
+    def up(o):
+        ch, last = chain_of(o)
+        objs.extend([o, last])
+        return [{"kind": c["kind"], "name": c["name"], "group": c["group"]} for c in reversed(ch)]
+
+    def me(o, kind=None):
+        return {"kind": kind or o.get("kind"), "name": meta(o).get("name"), "group": group_of(o.get("apiVersion"))}
+
+    cr_refs = CR_NAMES.get((ns, name), [])
+    if pods:
+        p = pods[0]
+        chain = up(p) + [me(p, "Pod")]
+        top = [c for c in chain[:-1] if c["kind"] in WORKLOAD_KINDS]
+        workload = "%s/%s" % (top[-1]["kind"], top[-1]["name"]) if top else "Pod/%s (no controller)" % meta(p).get("name")
+        phases = [(x.get("status") or {}).get("phase") for x in pods]
+        state = "mounted" if "Running" in phases else "pod %s: not mounted" % str(phases[0] or "unknown").lower()
+        evidence.append("volume of pod %s" % meta(p).get("name"))
+        if len(chain) > 1:
+            evidence.append("ownerReferences of the pod and of what owns it")
+    elif s_owner is not None:
+        chain = up(s_owner) + [me(s_owner, "StatefulSet")]
+        workload = "StatefulSet/%s" % meta(s_owner).get("name")
+        reps = (s_owner.get("spec") or {}).get("replicas", 1)
+        ordinal = int(name.rsplit("-", 1)[1])
+        if reps == 0:
+            state = "stopped: StatefulSet scaled to zero"
+        elif ordinal >= reps:
+            state = "%s ordinal %d is above the %d replica(s) of the StatefulSet" % (
+                "not in use now;" if R["pods"].ok else "unknown: pods not read,", ordinal, reps)
+        else:
+            state = "no pod now: StatefulSet replica %d is not running" % ordinal
+        evidence.append("volumeClaimTemplates of StatefulSet %s" % meta(s_owner).get("name"))
+    elif named:
+        o = named[0]
+        chain = up(o) + [me(o)]
+        workload = "%s/%s" % (o["kind"], meta(o).get("name"))
+        if o["kind"] == "CronJob":
+            state = "scheduled: CronJob uses it at its times (%s)" % (o.get("spec") or {}).get("schedule")
+        elif o["kind"] == "Job":
+            state = "used by a Job, no pod now"
+        elif (o.get("spec") or {}).get("replicas") == 0:
+            state = "stopped: %s scaled to zero" % o["kind"]
+        else:
+            state = "no pod now: named by the %s template" % o["kind"]
+        evidence.append("claimName in the pod template of %s %s" % (o["kind"], meta(o).get("name")))
+    elif ex["vm"] is not None:
+        vm = ex["vm"]
+        chain = [{"kind": VM_KIND, "name": meta(vm).get("name"), "group": VM_GROUP}]
+        ref = owner_of(pvc) or {}
+        if ref:
+            chain.append({"kind": ref.get("kind"), "name": ref.get("name"), "group": group_of(ref.get("apiVersion"))})
+        workload = "VirtualMachine/%s" % meta(vm).get("name")
+        state = "virtual machine disk, the machine is %s" % ("running" if ex["vm_running"] else "not running")
+        evidence.append("volumes of VirtualMachine %s" % meta(vm).get("name"))
+    elif (owner_of(pvc) or {}).get("kind") == "DataVolume" and not cr_refs:
+        ref = owner_of(pvc)
+        chain = [{"kind": "DataVolume", "name": ref.get("name"), "group": group_of(ref.get("apiVersion"))}]
+        workload = "DataVolume/%s" % ref.get("name")
+        if ex["old_vm"] is not None:
+            idle_dv = R["pods"].ok
+            state = "%s DataVolume owned by VirtualMachine %s, which no longer names it" % (
+                "not in use now;" if idle_dv else "unknown: pods not read,", meta(ex["old_vm"]).get("name"))
+        elif not R["pods"].ok:
+            state, certainty = "unknown: pods not read", "unknown"
+        else:
+            state, idle_dv = ("not in use now; DataVolume/%s owns it and no VirtualMachine uses it. Do not delete on this evidence"
+                              % ref.get("name")), True
+            certainty = "unknown" if holder_unread() else "inferred"
+        evidence.append("ownerReference of the claim: DataVolume %s" % ref.get("name"))
+    elif owner_of(pvc) or (ex["cr"] is not None and not cr_refs):
+        ref = owner_of(pvc) or {}
+        if ref:
+            chain = [{"kind": ref.get("kind"), "name": ref.get("name"), "group": group_of(ref.get("apiVersion"))}]
+            evidence.append("ownerReference of the claim: %s %s" % (ref.get("kind"), ref.get("name")))
+        else:
+            chain = [{"kind": ex["cr"]["kind"], "name": ex["cr"]["name"], "group": ex["cr"]["group"]}]
+        workload = "%s/%s" % (chain[0]["kind"], chain[0]["name"])
+        state = "owned by %s, no pod now" % chain[0]["kind"]
+        gone = stale_vm(r)
+        if gone:
+            restored = name.startswith("restore-") or any("restore.kubevirt.io" in k for k in list(labels(pvc)) + list(annos(pvc)))
+            state = ("left by a restore of %s, not in use" % gone) if restored else \
+                "owned by VirtualMachine %s, which does not use it, not in use" % gone
+    elif cr_refs:
+        kind, grp, cname, field, _ref = cr_refs[0]
+        chain = [{"kind": kind, "name": cname, "group": grp}]
+        workload = "%s/%s" % (kind, cname)
+        state = "named by a custom resource, no pod now"
+        evidence.append("field %s of %s %s" % (field, kind, cname))
+
+    for kind, grp, cname, field, _ref in cr_refs:
+        if state != "named by a custom resource, no pod now":
+            evidence.append("field %s of %s %s" % (field, kind, cname))
+    if R["pods"].status == "unknown" and "no pod now" in (state or ""):
+        state = "unknown: pods not read, %s" % re.sub(r",? ?no pod now:? ?", " ", state).replace(
+            " is not running", "").strip()
+
+    # A label convention (operator without ownerReference), already confirmed
+    # by reading the custom resource.
+    conv = ex["conv"]
+    if "/" in conv and not conv.startswith(("unknown", "none")):
+        kind, cname = conv.split(" (")[0].split("/", 1)
+        if not any(c["kind"] == kind and c["name"] == cname for c in chain):
+            grp = next((g for k, _r, g in SUPPORTED if k == kind), None) or ""
+            chain.insert(0, {"kind": kind, "name": cname, "group": grp})
+            evidence.append("operator labels on the workload, %s %s confirmed to exist" % (kind, cname))
+
+    not_in_use, unused_since = idle_dv, None
+    if ex["vm_note"]:
+        evidence.append(ex["vm_note"])
+    # 3. mounted by the live instance while the spec says something else
+    if pods and ex["vm"] is not None and (ex["vm_note"] or "").startswith("the running instance uses it"):
+        others = sorted(volume_names(((ex["vm"].get("spec") or {}).get("template") or {}).get("spec"))
+                        - volume_names((vmis_of(ns).get(meta(ex["vm"]).get("name")) or {}).get("spec")))
+        state = "in use by the running instance, the VirtualMachine spec names %s" % (
+            "another disk: %s" % ", ".join(others[:3]) if others else "other disks, not this one")
+    if state is None:
+        if not R["pods"].ok:
+            state, certainty = "unknown: pods not read", "unknown"
+        else:
+            not_in_use = True
+            state = "not in use now; no value that was read names it. Do not delete on this evidence"
+            certainty = "unknown" if holder_unread() else "inferred"
+    if not_in_use:
+        made = meta(pvc).get("creationTimestamp")
+        unused_since = "unknown: the cluster does not record when it was last used (claim created %s)" % (made or "at an unknown date")
+        # What was read, counted from the reads: nothing is listed that was not.
+        evidence.append("read: %s" % ", ".join(
+            [label for k, label in HOLDER_READS if R[k].ok]
+            + ["%d %s" % (n, what) for what, n in SEARCHED.items() if n]))
+        evidence.append("not read: Secrets, ConfigMaps, anything outside this cluster")
+        if holder_unread():
+            evidence.append("not read: %s" % holder_unread())
+    # No pod, and something would start it again: said, with what names it.
+    named_by = None
+    if R["pods"].ok and not pods:
+        namers = []
+        if s_owner is not None:
+            namers = ["StatefulSet/%s" % meta(s_owner).get("name")]
+        elif named:
+            namers = [workload + (" (schedule %s)" % (named[0].get("spec") or {}).get("schedule")
+                                  if named[0]["kind"] == "CronJob" else "")]
+        elif state.startswith("virtual machine disk") and not ex["vm_running"]:
+            namers = [workload]
+        elif (state.endswith("no pod now") and chain) or not_in_use:
+            # What can start a workload comes first; a record alone asks for no window.
+            said = []
+            if state.endswith("no pod now") and chain:
+                said.append((chain[0]["kind"], "%s/%s" % (chain[0]["kind"], chain[0]["name"]), {chain[0]["group"]}))
+            said += [(x.split("/")[0], x, NAMER_GROUP[x]) for x in sorted(READ_BY.get((ns, name), ()))]
+            records = []
+            for kind, text, groups in said:
+                what_is = [record_kind(kind, g) for g in groups]
+                if None in what_is and any(n == text or n.startswith(text + " ") for n in namers):
+                    continue
+                if None in what_is:
+                    grp = next(g for g in groups if record_kind(kind, g) is None)
+                    at = NAMED_AT.get((ns, name, text))
+                    namers.append(("%s" if grp in CORE_GROUPS else "%%s (%s)" % grp) % text
+                                  + (" in %s" % at if at else ""))
+                elif text not in [t for t, _ in records]:
+                    records.append((text, "storage record" if "storage record" in what_is else "record"))
+            namers = namers[:3]
+            if records and not namers:
+                if not not_in_use:
+                    evidence.insert(0, state)
+                not_in_use = True
+                state = "not in use now; recorded by %s (%s, not a user)" % (
+                    ", ".join(t for t, _ in records[:3]),
+                    "storage record" if all(w == "storage record" for _, w in records[:3]) else "record")
+        if namers:
+            named_by = ", ".join(namers)
+            managed = r["owner"]["operator"]
+            if (s_owner is not None or named) and "/" in managed and not managed.startswith("unknown"):
+                named_by += " (%s)" % managed
+            if not state.endswith("Do not delete on this evidence"):
+                evidence.insert(0, state)
+            state = "not in use now; named by %s. If it is started before the migration, it needs a window" % named_by
+    # The word, and nothing that says it is the claim: not a namer, not nothing.
+    in_text = None
+    if not named_by and not_in_use and R["pods"].ok and not pods:
+        found = sorted(TEXT_AT.get((ns, name), ()))
+        if found:
+            first = found[:3]
+            in_text = " and ".join(
+                "%s %s" % (how, ", ".join(t for k, t in first if k == kind_))
+                for kind_, how in ((0, "inside a text of"), (1, "in the status of")) if any(k == kind_ for k, _ in first))
+            if len(found) > 3:
+                in_text += " and %d more" % (len(found) - 3)
+            certainty = "unknown"
+            state = "not in use now; its name also appears %s: check whether it is this claim" % in_text
+    if ex["gaps"]:
+        certainty = "unknown"
+        evidence.append("owner chain not followed: %s" % ex["gaps"][0])
+
+    for key_, what in (("app.kubernetes.io/name", "label app.kubernetes.io/name"),
+                       ("app.kubernetes.io/instance", "label app.kubernetes.io/instance"),
+                       ("app", "label app")):
+        if labels(pvc).get(key_):
+            evidence.append("%s=%s" % (what, labels(pvc)[key_]))
+    evidence.append("created by: %s" % who_ev)
+    evidence.extend(EV_BY_CLAIM.get((ns, name), [])[:3])
+
+    details = []
+    for c in chain:
+        if c["group"] not in CORE_GROUPS and c["kind"] not in ("Pod",) and (c["kind"], c["group"]) != OUR_OWN:
+            d = operator_detail(c["kind"], c["group"], c["name"], ns, objs)
+            details.append(d)
+            break
+    chain_text = " -> ".join("%s/%s" % (c["kind"], c["name"]) for c in chain) or "-"
+    what = workload or ("nothing" if not_in_use and not named_by and not in_text and not holder_unread() else "unknown")
+    summary = "created by %s. %s. Controlled by %s. %s." % (who, what, chain_text, state)
+    return collections.OrderedDict([
+        ("summary", summary), ("created_by", who), ("created_by_evidence", who_ev),
+        ("workload", what), ("state", state), ("chain", ["%s/%s" % (c["kind"], c["name"]) for c in chain]),
+        ("chain_text", chain_text), ("certainty", certainty),
+        ("evidence", (["unknown: the events of the claim were not read"] if R["events"].status == "unknown" else [])
+         + evidence),
+        ("not_in_use", not_in_use), ("named_by", named_by),       # names only, or None
+        ("in_text", in_text),
+        ("namers_unread", "unknown: %s" % holder_unread() if holder_unread() else None), ("unused_since", unused_since),
+        ("operator_detail", details[0] if details else None)])
+
+
+for r in rows:
+    r["explanation"] = e_ = explain_claim(r)
+    # State, route and cutover say the same of a claim that is only named.
+    if e_["named_by"] and (r["owner"]["route"].startswith("not in use")
+                           or (r["owner"]["route"].startswith("unknown") and not e_["chain"])):
+        r["owner"]["route"] = "not in use now: named, needs a window if started"
+    elif e_["in_text"] and r["owner"]["route"].startswith("not in use"):
+        r["owner"]["route"] = "not in use now: its name is in a text or a status, check before migrating"
+
+# ── 6c. backend, copies, replicas, where the StorageClass is written ─────────
+# M. The PV says which backend holds it (backendUUID), not the driver.
+BACKEND_BY_UUID = {}
+for t in L("tbc"):
+    info = (t.get("status") or {}).get("backendInfo") or {}
+    if info.get("backendUUID"):
+        BACKEND_BY_UUID[info["backendUUID"]] = info.get("backendName") or (t.get("spec") or {}).get("backendName")
+for b in L("tbe"):
+    if b.get("backendUUID"):
+        BACKEND_BY_UUID[b["backendUUID"]] = b.get("backendName") or meta(b).get("name")
+
+
+def backend_of(row):
+    attrs = (((PV.get(row["volume"]) or {}).get("spec") or {}).get("csi") or {}).get("volumeAttributes") or {}
+    uuid_ = attrs.get("backendUUID")
+    if not uuid_:
+        return None
+    if uuid_ in BACKEND_BY_UUID:
+        return BACKEND_BY_UUID[uuid_]
+    if "unknown" in (R["tbc"].status, R["tbe"].status):
+        return "unknown: the Trident backend lists are not readable"
+    return "unknown: backend %s is not in the TridentBackendConfig or TridentBackend lists" % uuid_
+
+
+# B. Copies this product or a backup tool left behind. In use = live data.
+COPY_OWNERS = {"ReplicationSource": "VolSync", "ReplicationDestination": "VolSync",
+               "DataUpload": "Velero", "DataDownload": "Velero"}
+ROLE_LABEL = "trident-port.io/role"
+
+
+def tool_pod(o):
+    """Whether a pod or a template is a mover of this product or of a backup tool."""
+    lab = labels(o)
+    return (lab.get("app") == "pvc-migration" or lab.get("app.kubernetes.io/created-by") == "volsync"
+            or "velero.io/data-upload" in lab or "velero.io/data-download" in lab or lab.get("createdBy") == "kanister")
+
+
+WORKLOAD_READS = ("pods", "deploy", "sts", "ds", "job", "cronjob")
+
+
+def in_use(row):
+    """An application uses the claim now, or would when it starts."""
+    ex = row["_ex"]
+    key_ = (row["namespace"], row["name"])
+    return bool([p for p in row["_pods"] if not tool_pod(p)]
+                or (ex["sts"] is not None)
+                or any(not tool_pod(o) for o in NAMED_BY_TEMPLATE.get(key_, []))
+                or ex["vm"] is not None or CR_NAMES.get(key_))
+
+
+def copy_of(row):
+    """(tool, of what) for a claim a tool left behind, or None. A claim in use
+    is data whatever its owner, labels or name say. With the pods or the
+    workloads unread nobody can tell, and nothing is called a copy."""
+    pvc = row["_ex"]["pvc"]
+    lab, name = labels(pvc), row["name"]
+    if any(R[k].status == "unknown" for k in WORKLOAD_READS) or in_use(row):
+        return None
+    for ref in meta(pvc).get("ownerReferences") or []:
+        tool = COPY_OWNERS.get(ref.get("kind")) or ("Trident Protect" if group_of(ref.get("apiVersion")) == "protect.trident.netapp.io" else None)
+        if tool:
+            return tool, "%s/%s" % (ref.get("kind"), ref.get("name"))
+    if lab.get("app.kubernetes.io/created-by") == "volsync":
+        return "VolSync", "label app.kubernetes.io/created-by=volsync"
+    if lab.get("createdBy") == "kanister":
+        return "Kasten", "label createdBy=kanister"
+    if lab.get("app") == "containerized-data-importer" and name.endswith("-scratch"):
+        return "CDI scratch space", "label app=containerized-data-importer, name *-scratch"
+    m = re.match(r"^(.*?)(%s|-tp-back(?:-[0-9a-z]+)?)$" % re.escape(DEST_SUFFIX), name)
+    root = lab.get("trident-port.io/root-claim") or annos(pvc).get("trident-port.io/source-claim") or annos(pvc).get("original-pvc")
+    if lab.get(ROLE_LABEL) == "destination" or m or (root and root != name and lab.get("app.kubernetes.io/managed-by") == "trident-port"):
+        what = "retained source of" if m and m.group(2).startswith("-tp-back") else "destination of"
+        return "Trident Port", "%s %s" % (what, root or (m.group(1) if m else "unknown claim"))
+    return None
+
+
+# Q/R/T. What the custom resource says.
+CR_OBJ = {}
+
+
+def cr_object(kind, group, name, ns):
+    return custom_owner({"kind": kind, "apiVersion": group + "/v1", "name": name}, ns)
+
+
+def num_of(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def cr_replicas(obj):
+    spec = (obj or {}).get("spec") or {}
+    for k in ("instances", "replicas", "members", "nodes", "replicaCount", "numberOfInstances", "size"):
+        if num_of(spec.get(k)) is not None:
+            return spec[k], "spec.%s" % k
+    for lst, k in (("nodeSets", "count"), ("replsets", "size"), ("datacenters", "members")):
+        rows_ = spec.get(lst)
+        if isinstance(rows_, list) and rows_ and all(num_of((x or {}).get(k)) is not None for x in rows_):
+            return sum(x[k] for x in rows_), "spec.%s[].%s" % (lst, k)
+    return None, None
+
+
+LEADER_LABELS = ("cnpg.io/instanceRole", "role", "spilo-role", "postgres-operator.crunchydata.com/role",
+                 "redis-role", "mysql.oracle.com/cluster-role", "apps.kubedb.com/role")
+PODS_BY_NS = collections.defaultdict(list)
+for p in L("pods"):
+    PODS_BY_NS[meta(p).get("namespace")].append(p)
+
+
+def leader_of(obj, row):
+    st = (obj or {}).get("status") or {}
+    for k in ("currentPrimary", "primary", "master"):
+        if isinstance(st.get(k), str) and st[k]:
+            return st[k], "status.%s" % k
+    mates = set()
+    for p in row["_pods"]:
+        ref = owner_of(p) or {}
+        mates.add((ref.get("kind"), ref.get("name")))
+    for p in PODS_BY_NS.get(row["namespace"], []):
+        ref = owner_of(p) or {}
+        if (ref.get("kind"), ref.get("name")) in mates:
+            for k in LEADER_LABELS:
+                if labels(p).get(k) in ("primary", "master", "leader", "PRIMARY"):
+                    return meta(p).get("name"), "pod label %s" % k
+    return None, None
+
+
+SC_KEY = re.compile(r"storageclass(name)?$|^class$", re.I)
+
+
+def sc_fields(node, path, out):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            p_ = path + [str(k)]
+            if isinstance(v, str) and SC_KEY.search(str(k)) and (str(k) != "class" or "storage" in ".".join(path).lower()):
+                out.append((".".join(p_), v))
+            else:
+                sc_fields(v, p_, out)
+    elif isinstance(node, list):
+        for v in node:
+            sc_fields(v, path[:-1] + [path[-1] + "[]"] if path else path, out)
+
+
+SC_REGISTRY = json.loads(os.environ.get("TP_SC_FIELDS", "") or "{}")
+
+
+def registry_sc_path(kind, cr_name, claim):
+    for pattern, path in SC_REGISTRY.get(kind, []):
+        if pattern is None or re.match(pattern.replace("{name}", re.escape(cr_name)), claim):
+            return path
+    return None
+
+
+def storage_class_written_in(row, cr, obj):
+    ex = row["_ex"]
+    if obj is not None:
+        found = []
+        sc_fields(obj.get("spec") or {}, ["spec"], found)
+        right = [f for f, v in found if v == row["storage_class"]] or [f for f, _v in found]
+        if right:
+            return "%s %s: %s" % (cr["kind"], cr["name"], ", ".join(sorted(set(right))[:3]))
+        path = registry_sc_path(cr["kind"], cr["name"], row["name"])
+        if path:
+            return "%s %s: %s (not set, the cluster default or the operator chooses)" % (cr["kind"], cr["name"], path.replace("[*]", "[]"))
+        return "%s %s: no StorageClass field set in the resource" % (cr["kind"], cr["name"])
+    if ex["sts"] is not None or (row["_pods"] and row["workload"].startswith("StatefulSet/")):
+        return "%s volumeClaimTemplates[].spec.storageClassName" % row["workload"].split(" ")[0]
+    return "PersistentVolumeClaim manifest: spec.storageClassName"
+
+
+# ── where a change to the StorageClass is written for a chart, and from where ─
+# A claim of a Helm release has no manifest of its own to edit: the chart
+# renders it from values. A key of the values is named only when it was seen in
+# values already read, with the class of the claim; never a guessed one.
+def values_keys(values, storage_class):
+    found = []
+    if isinstance(values, dict):
+        sc_fields(values, [], found)
+        return sorted({f for f, v in found if v == storage_class})[:3]
+    stack = []
+    for line in str(values or "").splitlines():
+        m = _YKEY.match(line)
+        if not m:
+            continue
+        depth = len(m.group("ind")) + len(m.group("dash"))
+        stack = [x for x in stack if x[0] < depth] + [(depth, m.group("key").strip())]
+        val = (m.group("val") or "").split(" #")[0].strip().strip("'\"")
+        if val == storage_class and SC_KEY.search(stack[-1][1]) and \
+                (stack[-1][1] != "class" or any("storage" in k.lower() or "persist" in k.lower() for _d, k in stack[:-1])):
+            found.append(".".join(k for _d, k in stack))
+    return sorted(set(found))[:3]
+
+
+def key_text(keys):
+    return "key %s" % ", ".join(keys) if keys else "the key depends on the chart"
+
+
+HR_BY = {key(h): h for h in L("fx_hr")}
+KS_BY = {key(k): k for k in L("fx_ks")}
+
+
+def chart_values_place(row, objs):
+    """Where the StorageClass of a claim of a chart is set, or None when the
+    claim is of no chart."""
+    gitops, sc_name = row["owner"]["gitops"], row["storage_class"]
+    release = row["owner"]["helm_release"]
+    chart = next((labels(o).get("helm.sh/chart") for o in objs if labels(o).get("helm.sh/chart")), None)
+    if gitops.startswith("flux-helmrelease:"):
+        ref = gitops.split(":", 1)[1]
+        ns, name = ref.split("/", 1) if "/" in ref else (row["namespace"], ref)
+        hr = HR_BY.get((ns, name))
+        keys = values_keys(((hr or {}).get("spec") or {}).get("values"), sc_name)
+        return "spec.values (or valuesFrom) of HelmRelease %s/%s, %s" % (ns, name, key_text(keys))
+    if gitops.startswith("argocd:"):
+        app = APP_OBJ.get(gitops.split(":", 1)[1].split("/")[-1]) or {}
+        spec = app.get("spec") or {}
+        srcs = spec.get("sources") or ([spec["source"]] if spec.get("source") else [])
+        helm = [x for x in srcs if x.get("chart") or x.get("helm") is not None]
+        kinds = [(app.get("status") or {}).get("sourceType")] + list((app.get("status") or {}).get("sourceTypes") or [])
+        if helm or "Helm" in kinds:
+            keys = []
+            for x in helm:
+                h = x.get("helm") or {}
+                keys += values_keys(h.get("valuesObject"), sc_name) + values_keys(h.get("values"), sc_name)
+                keys += [p_.get("name") for p_ in h.get("parameters") or [] if p_.get("value") == sc_name]
+            return "Helm values of Argo CD Application %s/%s, %s" % (key(app)[0], key(app)[1], key_text(sorted(set(keys))[:3]))
+        return None
+    if release.startswith("none"):
+        return None
+    if release.startswith("unknown"):
+        return "Helm values of the release of namespace %s (the release name is not on the object), %s" % (row["namespace"], key_text([]))
+    rns = next((annos(o).get("meta.helm.sh/release-namespace") for o in objs
+                if annos(o).get("meta.helm.sh/release-namespace")), row["namespace"])
+    return "Helm values of release %s/%s, chart %s, %s" % (rns, release, chart or "unknown: no helm.sh/chart label", key_text([]))
+
+
+FLUX_SOURCES = {"GitRepository": "fx_git", "OCIRepository": "fx_oci", "Bucket": "fx_bucket", "HelmRepository": "fx_helmrepo"}
+
+
+def flux_source(ref, ns):
+    """The url (and ref) of a Flux source object, or "not readable"."""
+    ref = ref or {}
+    listed_ = FLUX_SOURCES.get(ref.get("kind"))
+    if not listed_:
+        return "not readable"
+    obj = next((x for x in L(listed_) if key(x) == (ref.get("namespace") or ns, ref.get("name"))), None)
+    if obj is None:
+        return "not readable"
+    spec = obj.get("spec") or {}
+    url = spec.get("url") or ("%s/%s" % (spec.get("endpoint"), spec.get("bucketName")) if spec.get("endpoint") else None)
+    if not url:
+        return "not readable"
+    at = spec.get("ref") or {}
+    pinned = next(("%s %s" % (k, at[k]) for k in ("branch", "tag", "semver", "commit", "name", "digest") if at.get(k)), None)
+    return safe_url(url) + (" (%s)" % pinned if pinned else "")
+
+
+def flux_origin(gitops, namespace):
+    """(repository, path or chart) of a Flux-managed claim."""
+    kind, ref = gitops.split(":", 1)
+    ns, name = ref.split("/", 1) if "/" in ref else (namespace, ref)
+    if kind == "flux-kustomization":
+        obj = KS_BY.get((ns, name))
+        if obj is None:
+            return "not readable", "not readable"
+        spec = obj.get("spec") or {}
+        return flux_source(spec.get("sourceRef"), ns), spec.get("path") or "./"
+    obj = HR_BY.get((ns, name))
+    if obj is None:
+        return "not readable", "not readable"
+    spec = obj.get("spec") or {}
+    if spec.get("chartRef"):
+        chart_ref = spec["chartRef"]
+        return flux_source(chart_ref, ns), "%s %s" % (chart_ref.get("kind"), chart_ref.get("name"))
+    chart = (spec.get("chart") or {}).get("spec") or {}
+    return flux_source(chart.get("sourceRef"), ns), chart.get("chart") or "not readable"
+
+
+def git_origin(row):
+    gitops = row["owner"]["gitops"]
+    if gitops.startswith("argocd:"):
+        return argo_source(gitops)
+    if gitops.startswith("flux-"):
+        return flux_origin(gitops, row["namespace"])
+    return "-", "-"
+
+
+def argo_source(gitops):
+    if not gitops.startswith("argocd:"):
+        return "-", "-"
+    app = APP_OBJ.get(gitops.split(":", 1)[1].split("/")[-1])
+    if app is None:
+        return ("unknown: the Application was not read",) * 2
+    spec = app.get("spec") or {}
+    srcs = spec.get("sources") or ([spec["source"]] if spec.get("source") else [])
+    return ("|".join(safe_url(x.get("repoURL")) or "-" for x in srcs) or "-",
+            "|".join(x.get("path") or x.get("chart") or "-" for x in srcs) or "-")
+
+
+def cutover_of(row):
+    r = row["owner"]["route"]
+    wl = row["workload"]
+    if r.startswith("not in use now: named") and not row["copy"]:
+        return "a window if it is started"
+    if r.startswith("not in use now: its name") and not row["copy"]:
+        return "a window if it is this claim and is started"
+    if r.startswith(("not in use", "not migrated")) or row["copy"]:
+        return "none (not in use)"
+    if r.startswith("unknown"):
+        return "unknown"
+    if wl.startswith("VirtualMachine"):
+        return "stop the VirtualMachine"
+    if "operator" in r:
+        return "through the custom resource"
+    if wl.startswith("CronJob/"):
+        return "suspend the CronJob"
+    if wl.startswith("Job/"):
+        return "wait for the Job to end"
+    if wl.startswith("StatefulSet/"):
+        return "PV-SWAP"
+    if wl.startswith(("Deployment/", "DaemonSet/")):
+        return "scale-to-zero"
+    return "unknown"
+
+
+SNAPSHOTS = collections.Counter()
+for v in L("snapshots"):
+    src = ((v.get("spec") or {}).get("source") or {}).get("persistentVolumeClaimName")
+    if src:
+        SNAPSHOTS[(meta(v).get("namespace"), src)] += 1
+
+for r in rows:
+    gone = stale_vm(r)
+    if gone:
+        r["owner"]["route"] = "not migrated: VirtualMachine %s does not use it" % gone
+    real = backend_of(r)
+    if real:
+        r["trident_backend"] = real
+    hit = copy_of(r)
+    r["copy"] = collections.OrderedDict([("tool", hit[0]), ("of", hit[1])]) if hit else None
+    r["snapshots"] = SNAPSHOTS.get((r["namespace"], r["name"]), 0) if R["snapshots"].status != "unknown" else R["snapshots"].reason
+    cr = r["operator_cr"]
+    if cr and (cr["kind"], cr["group"]) == OUR_OWN:
+        cr = None
+    if cr is None and "/" in r["owner"]["operator"] and not r["owner"]["operator"].startswith(("unknown", "none")):
+        kind_, cname_ = r["owner"]["operator"].split(" (")[0].split("/", 1)
+        cr = {"kind": kind_, "name": cname_, "group": next((g for k, _x, g in SUPPORTED if k == kind_), None) or ""}
+    obj = cr_object(cr["kind"], cr["group"], cr["name"], r["namespace"]) if cr and cr["group"] else None
+    replicas, where = cr_replicas(obj)
+    if replicas is None:
+        hold = r["workload"].split(" ")[0].split("/")
+        wobj = OBJ.get((hold[0], r["namespace"], hold[-1]))
+        if wobj is not None and isinstance((wobj.get("spec") or {}).get("replicas"), int):
+            replicas, where = wobj["spec"]["replicas"], "%s spec.replicas" % hold[0]
+    r["replicas"] = replicas
+    r["replicas_source"] = where
+    leader, lwhere = leader_of(obj, r) if (replicas or 0) > 1 else (None, None)
+    r["leader"] = leader or ("unknown: neither the custom resource nor the pod labels say" if (replicas or 0) > 1 else "-")
+    r["leader_source"] = lwhere
+    r["storage_class_set_in"] = storage_class_written_in(r, cr, obj)
+    held = r["workload"].split(" ")[0].split("/")
+    objs = [x for x in (r["_ex"]["pvc"], OBJ.get((held[0], r["namespace"], held[-1])), obj) if x]
+    place = chart_values_place(r, objs)
+    if place:
+        # A resource of an operator that a chart renders is changed in the values too.
+        r["storage_class_set_in"] = ("%s, rendered from %s" % (r["storage_class_set_in"], place)) if obj is not None else place
+    if VM_KIND in CUSTOM_REFUSED and VM_KIND not in r["workload"]:
+        r["storage_class_set_in"] = "%s (unknown: the VirtualMachines were not read)" % r["storage_class_set_in"]
+    r["git_repo"], r["git_path"] = git_origin(r)
+    r["argo_repo"], r["argo_path"] = argo_source(r["owner"]["gitops"])
+    parents = []
+    if obj is not None:
+        up = owner_of(obj)
+        if up:
+            parents.append("%s/%s" % (up.get("kind"), up.get("name")))
+        elif cr["kind"] == "KafkaNodePool" and labels(obj).get("strimzi.io/cluster"):
+            parents.append("Kafka/%s" % labels(obj)["strimzi.io/cluster"])
+    r["custom_resource"] = " <- ".join(["%s/%s" % (cr["kind"], cr["name"])] + parents) if cr else "-"
+    refs = [(cr["kind"], cr["group"], cr["name"])] if cr else []
+    for parent in parents:
+        pkind, pname = parent.split("/", 1)
+        pgroup = group_of((owner_of(obj) or {}).get("apiVersion")) if owner_of(obj) else "kafka.strimzi.io"
+        refs.append((pkind, pgroup, pname))
+    r["_cr_refs"] = refs
+    ctl = "-"
+    if r["_pods"]:
+        ch = (pod_info.get(key(r["_pods"][0])) or {}).get("chain") or []
+        core = [c for c in ch if c["group"] in CORE_GROUPS or c["kind"] == "StrimziPodSet"]
+        ctl = "%s/%s" % (core[-1]["kind"], core[-1]["name"]) if core else ("%s/%s" % (ch[0]["kind"], ch[0]["name"]) if ch else "bare pod")
+    r["pod_controller"] = ctl
+    r["cutover"] = cutover_of(r)
+    if r["copy"]:
+        r["owner"]["route"] = "not migrated: copy left by %s" % r["copy"]["tool"]
+
+def is_own(row):
+    """This product's own volume: a Helm release of its chart or name. A copy
+    it made carries managed-by trident-port, never Helm."""
+    pvc = row["_ex"]["pvc"]
+    lab = labels(pvc)
+    ours = lab.get("app.kubernetes.io/name") == "trident-port" or re.match(r"^trident-port-[0-9]", lab.get("helm.sh/chart") or "")
+    helm = lab.get("app.kubernetes.io/managed-by") == "Helm" or annos(pvc).get("meta.helm.sh/release-name")
+    return bool(ours and helm and not lab.get(ROLE_LABEL))
+
+
+for r in rows:
+    r["product_own"] = is_own(r)
+    if r["product_own"]:
+        r["owner"]["route"] = "Trident Port itself, not migrated"
+        r["cutover"] = "not migrated"
+
+# A claim mounted by a file server or a provisioner that other claims live on:
+# stopping it stops them. The server address of a volume leads to a Service or
+# a pod of this cluster, or the provisioner name of a class to a Deployment.
+SERVICE_AT = {}       # address -> (namespace, service)
+for svc in L("services"):
+    sns, sname = key(svc)
+    spec = svc.get("spec") or {}
+    addresses = [spec.get("clusterIP")] + list(spec.get("externalIPs") or []) + \
+        [x.get("ip") for x in ((svc.get("status") or {}).get("loadBalancer") or {}).get("ingress") or []]
+    for a_ in addresses:
+        if a_ and a_ != "None":
+            SERVICE_AT[a_] = (sns, sname)
+    for dns in ("%s.%s" % (sname, sns), "%s.%s.svc" % (sname, sns), "%s.%s.svc.cluster.local" % (sname, sns)):
+        SERVICE_AT[dns] = (sns, sname)
+SVC_BY = {key(x): x for x in L("services")}
+POD_IP = {(p.get("status") or {}).get("podIP"): p for p in L("pods") if (p.get("status") or {}).get("podIP")
+          and not (p.get("spec") or {}).get("hostNetwork")}
+
+
+def claims_of_pods(pods_):
+    return {(meta(p).get("namespace"), (v.get("persistentVolumeClaim") or {}).get("claimName"))
+            for p in pods_ for v in (p.get("spec") or {}).get("volumes") or [] if v.get("persistentVolumeClaim")}
+
+
+def server_of(pv):
+    spec = (pv or {}).get("spec") or {}
+    attrs = (spec.get("csi") or {}).get("volumeAttributes") or {}
+    value = (spec.get("nfs") or {}).get("server") or attrs.get("server") or (spec.get("iscsi") or {}).get("targetPortal") \
+        or attrs.get("targetPortal")
+    value = str(value or "").strip().rstrip(".")
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def claims_behind(address):
+    """The claims mounted by whatever answers at an address inside the cluster."""
+    if address in POD_IP:
+        return claims_of_pods([POD_IP[address]])
+    parts = address.split(".")
+    if address.endswith((".svc", ".svc.cluster.local")) and len(parts) > 3 and parts[2] != "svc":
+        address = ".".join(parts[1:])          # pod.service.namespace.svc of a headless service
+    hit = SERVICE_AT.get(address)
+    if not hit:
+        return set()
+    selector = (SVC_BY[hit].get("spec") or {}).get("selector")
+    return claims_of_pods([p for p in PODS_BY_NS.get(hit[0], []) if selects(selector, labels(p))])
+
+
+def selects(selector, lab):
+    return bool(selector) and all(lab.get(k) == v for k, v in selector.items())
+
+
+SERVES = collections.defaultdict(set)        # claim -> the claims that live on it
+_behind = {}
+for pvc in L("pvc"):
+    pv = PV.get((pvc.get("spec") or {}).get("volumeName"))
+    address = server_of(pv)
+    if address:
+        if address not in _behind:
+            _behind[address] = claims_behind(address)
+        for holder in _behind[address]:
+            if holder != key(pvc):
+                SERVES[holder].add("%s/%s" % key(pvc))
+# A provisioner outside CSI is a Deployment of the cluster, known by its name.
+_by_class = collections.defaultdict(list)
+for pvc in L("pvc"):
+    _by_class[(pvc.get("spec") or {}).get("storageClassName")].append(key(pvc))
+for scname, sc_ in SC.items():
+    provisioner = sc_.get("provisioner") or ""
+    if "/" not in provisioner or provisioner.startswith("kubernetes.io/") or not _by_class.get(scname):
+        continue
+    tail = provisioner.rsplit("/", 1)[1]
+    if len(tail) < 5:
+        continue
+    for d in L("deploy") + L("sts"):
+        dns, dname = key(d)
+        if dname == tail or (len(tail) > 6 and tail in dname):
+            selector = (((d.get("spec") or {}).get("selector") or {}).get("matchLabels")) or {}
+            for holder in claims_of_pods([p for p in PODS_BY_NS.get(dns, []) if selects(selector, labels(p))]):
+                SERVES[holder].update("%s/%s" % other for other in _by_class[scname] if other != holder)
+
+def first_ten(names):
+    return ", ".join(names[:10]) + (" and %d more" % (len(names) - 10) if len(names) > 10 else "")
+
+
+for r in rows:
+    served = sorted(SERVES.get((r["namespace"], r["name"]), ()))
+    r["serves_claims"] = served
+    if served and not r["product_own"]:
+        r["owner"]["route"] = "move those claims first: serves %d other claim(s), stopping it stops them" % len(served)
+        r["cutover"] = "move those claims first"
+        r["explanation"]["evidence"].append("serves %d other claim(s), stopping it stops them: %s" % (
+            len(served), first_ten(served)))
+
+COPIES = [r for r in rows if r["copy"]]
+LIVE = [r for r in rows if not r["copy"] and not r["product_own"]]
+
+# ── 6d. how each application is built ───────────────────────────────────────
+# One entry per custom resource, Helm release, Argo CD application or loose
+# workload, with its claims. Only fields of objects the API returns: no data,
+# no environment variable, no ConfigMap, no Secret.
+def app_key(r):
+    ns = r["namespace"]
+    o = r["owner"]
+    if r["custom_resource"] != "-":
+        return ("operator resource", ns, r["custom_resource"].split(" <- ")[-1])
+    if not o["helm_release"].startswith(("none", "unknown")):
+        return ("Helm release", ns, o["helm_release"])
+    if o["gitops"].startswith(("argocd:", "flux-")):
+        return ("GitOps application", ns, o["gitops"].split(":", 1)[1])
+    wl = r["workload"].split(" ")[0]
+    if "/" in wl and not wl.startswith("none"):
+        return ("workload", ns, wl)
+    return ("loose claim", ns, r["name"])
+
+
+POD_AT = {(meta(p).get("namespace"), meta(p).get("name")): p for p in L("pods")}
+
+
+def is_ready(p):
+    st = p.get("status") or {}
+    cond = next((c for c in st.get("conditions") or [] if c.get("type") == "Ready"), None)
+    return st.get("phase") == "Running" and (cond is None or cond.get("status") == "True")
+
+
+def holder_template(r):
+    """(workload object or None, pod spec, labels) of what holds a claim."""
+    kind_name = r["workload"].split(" ")[0].split("/")
+    wobj = OBJ.get((kind_name[0], r["namespace"], kind_name[-1]))
+    pods_ = [POD_AT[(r["namespace"], m["pod"])] for m in r["mounted_by"] if (r["namespace"], m["pod"]) in POD_AT]
+    if pods_:
+        return wobj, pods_[0].get("spec") or {}, labels(pods_[0])
+    if wobj is not None:
+        tmpl = (wobj.get("spec") or {}).get("template") or {}
+        return wobj, template_spec(wobj), (tmpl.get("metadata") or {}).get("labels") or {}
+    return None, {}, {}
+
+
+def placement_of(spec):
+    out = []
+    if spec.get("nodeSelector"):
+        out.append("nodeSelector %s" % ",".join(sorted(spec["nodeSelector"])))
+    aff = spec.get("affinity") or {}
+    for k in ("nodeAffinity", "podAffinity", "podAntiAffinity"):
+        if aff.get(k):
+            out.append("%s (%s)" % (k, "required" if any(x.startswith("required") for x in aff[k]) else "preferred"))
+    for t in spec.get("topologySpreadConstraints") or []:
+        out.append("topologySpread on %s" % t.get("topologyKey"))
+    return out
+
+
+FACT_KEY = re.compile(r"^(instances|replicas|members|nodes|size|replicaCount|numberOfInstances|shards|"
+                      r"readyInstances|readyReplicas|availableReplicas|healthyReplicas|currentPrimary|targetPrimary|"
+                      r"phase|quorum|method|number)$|synchron|syncReplica|replication\.?[fF]actor|min\.insync|quorum", re.I)
+NOT_A_FACT = re.compile(r"secret|password|token|credential|annotation|label|env\b|command|args|resources|storage", re.I)
+
+
+def facts_of(node, path, out, depth=0):
+    if depth > 6 or len(out) >= 30:
+        return
+    if isinstance(node, dict):
+        for k, v in node.items():
+            p_ = path + [str(k)]
+            if NOT_A_FACT.search(str(k)) or SECRET_KEY.search(str(k)):
+                continue
+            if isinstance(v, (dict, list)):
+                facts_of(v, p_, out, depth + 1)
+            elif FACT_KEY.search(str(k)) or any(re.search(r"synchron", x, re.I) for x in path):
+                if isinstance(v, (int, float, bool)) or (isinstance(v, str) and re.match(r"^[A-Za-z0-9 ._-]{1,60}$", v)):
+                    out[".".join(p_)] = v
+    elif isinstance(node, list):
+        for v in node[:5]:
+            facts_of(v, path, out, depth + 1)
+
+
+DEP_KEY = re.compile(r"zookeeper|etcd|kafka|redis|postgres|elasticsearch|bootstrapservers|.+Ref$", re.I)
+
+
+def depends_of(node, path, out, depth=0):
+    """References a custom resource declares to another resource or service."""
+    if depth > 6 or not isinstance(node, dict):
+        return
+    for k, v in node.items():
+        if NOT_A_FACT.search(str(k)) or SECRET_KEY.search(str(k)) or re.search(r"config", str(k), re.I):
+            continue
+        p_ = path + [str(k)]
+        if DEP_KEY.search(str(k)):
+            if isinstance(v, dict) and isinstance(v.get("name"), str):
+                out.append("%s: %s" % (".".join(p_), v["name"]))
+                continue
+            if isinstance(v, str) and re.match(r"^[A-Za-z0-9._:,-]{1,200}$", v):
+                out.append("%s: %s" % (".".join(p_), v))
+                continue
+        depends_of(v, p_, out, depth + 1)
+
+
+def backups_of(ns, lab_names):
+    out = []
+    for sch in L("velero"):
+        spec = sch.get("spec") or {}
+        tmpl = spec.get("template") or {}
+        inc = tmpl.get("includedNamespaces") or ["*"]
+        if (ns not in inc and "*" not in inc) or ns in (tmpl.get("excludedNamespaces") or []):
+            continue
+        out.append("Velero Schedule %s (%s)%s" % (key(sch)[1], spec.get("schedule"),
+                                                   ", PAUSED: no backup runs" if spec.get("paused") else ""))
+    for sb in L("scheduledbackups"):
+        spec = sb.get("spec") or {}
+        if key(sb)[0] == ns and ((spec.get("cluster") or {}).get("name")) in lab_names:
+            out.append("ScheduledBackup %s (%s)%s" % (key(sb)[1], spec.get("schedule"),
+                                                      ", SUSPENDED: no backup runs" if spec.get("suspend") else ""))
+    for cj in L("cronjob"):
+        spec = cj.get("spec") or {}
+        if key(cj)[0] == ns and re.search(r"backup|dump|snapshot", key(cj)[1], re.I):
+            out.append("CronJob %s (%s), by its name%s" % (key(cj)[1], spec.get("schedule"),
+                                                           ", SUSPENDED" if spec.get("suspend") else ""))
+    for res, what in ((R["velero"], "Velero Schedules"), (R["scheduledbackups"], "ScheduledBackups"), (R["cronjob"], "CronJobs")):
+        if res.status == "unknown":
+            out.append("unknown: %s not read" % what)
+    return out
+
+
+def read_or(res, value, what):
+    return value if res.status != "unknown" else "unknown: %s not read" % what
+
+
+apps_by_key = collections.OrderedDict()
+for r in LIVE:
+    apps_by_key.setdefault(app_key(r), []).append(r)
+APPLICATIONS = []
+for (atype, ns, aname), group in apps_by_key.items():
+    workloads, services, pdbs, hpas, placement, labsets = [], [], [], [], [], []
+    for r in group:
+        wobj, pspec, lab = holder_template(r)
+        r["application"], r["application_type"] = aname, atype
+        for x in placement_of(pspec):
+            if x not in placement:
+                placement.append(x)
+        if lab and lab not in labsets:
+            labsets.append(lab)
+        if wobj is not None:
+            w = collections.OrderedDict([("kind", wobj.get("kind")), ("name", meta(wobj).get("name")),
+                                         ("replicas", (wobj.get("spec") or {}).get("replicas"))])
+            if w not in workloads:
+                workloads.append(w)
+    for svc in L("services"):
+        if key(svc)[0] == ns and any(selects((svc.get("spec") or {}).get("selector"), x) for x in labsets):
+            services.append(collections.OrderedDict([
+                ("name", key(svc)[1]), ("type", (svc.get("spec") or {}).get("type")),
+                ("ports", [p_.get("port") for p_ in (svc.get("spec") or {}).get("ports") or []])]))
+    names = {x["name"] for x in services}
+    exposed = []
+    for ing in L("ingress"):
+        if key(ing)[0] != ns:
+            continue
+        for rule in (ing.get("spec") or {}).get("rules") or []:
+            for path_ in (rule.get("http") or {}).get("paths") or []:
+                if ((path_.get("backend") or {}).get("service") or {}).get("name") in names:
+                    exposed.append("Ingress %s" % key(ing)[1])
+    for route in L("routes"):
+        if key(route)[0] == ns and ((route.get("spec") or {}).get("to") or {}).get("name") in names:
+            exposed.append("Route %s" % key(route)[1])
+    for pdb in L("pdb"):
+        sel = ((pdb.get("spec") or {}).get("selector") or {}).get("matchLabels")
+        if key(pdb)[0] == ns and any(selects(sel, x) for x in labsets):
+            sp, st = pdb.get("spec") or {}, pdb.get("status") or {}
+            pdbs.append("%s (minAvailable=%s, maxUnavailable=%s, disruptions allowed now=%s)" % (
+                key(pdb)[1], sp.get("minAvailable", "-"), sp.get("maxUnavailable", "-"), st.get("disruptionsAllowed", "unknown")))
+    targets = {(w["kind"], w["name"]) for w in workloads}
+    for h in L("hpa"):
+        ref = (h.get("spec") or {}).get("scaleTargetRef") or {}
+        if key(h)[0] == ns and (ref.get("kind"), ref.get("name")) in targets:
+            hpas.append("%s (%s to %s)" % (key(h)[1], (h.get("spec") or {}).get("minReplicas"), (h.get("spec") or {}).get("maxReplicas")))
+    facts, depends, cr_names = collections.OrderedDict(), [], set()
+    if atype == "operator resource":
+        for kind_, grp, cname_ in group[0]["_cr_refs"]:
+            cr_names.add(cname_)
+            obj = cr_object(kind_, grp, cname_, ns) if grp else None
+            if obj:
+                found = collections.OrderedDict()
+                facts_of(obj.get("spec") or {}, ["spec"], found)
+                facts_of(obj.get("status") or {}, ["status"], found)
+                facts.update(("%s %s" % (kind_, k), v) for k, v in found.items())
+                depends_of(obj.get("spec") or {}, ["spec"], depends)
+    replicas = [r["replicas"] for r in group if isinstance(r["replicas"], int)]
+    leaders = sorted({r["leader"] for r in group if not r["leader"].startswith(("unknown", "-"))})
+    APPLICATIONS.append(collections.OrderedDict([
+        ("name", aname), ("type", atype), ("namespace", ns),
+        ("claims", sorted(r["name"] for r in group)),
+        ("provisioned_bytes", sum(r["requested_bytes"] for r in group if isinstance(r["requested_bytes"], (int, float)))),
+        ("replicas", max(replicas) if replicas else None), ("leader", leaders[0] if leaders else None),
+        ("pods_ready", len({(ns, m["pod"]) for r in group for m in r["mounted_by"]
+                            if (ns, m["pod"]) in POD_AT and is_ready(POD_AT[(ns, m["pod"])])}) if R["pods"].ok else None),
+        ("workloads", workloads),
+        ("storage_classes", sorted({r["storage_class"] for r in group})),
+        ("storage_class_set_in", sorted({r["storage_class_set_in"] for r in group})),
+        ("gitops", sorted({r["owner"]["gitops"] for r in group})),
+        ("argo_repo", sorted({r["argo_repo"] for r in group})), ("argo_path", sorted({r["argo_path"] for r in group})),
+        ("placement", placement),
+        ("pod_disruption_budgets", read_or(R["pdb"], pdbs, "PodDisruptionBudgets")),
+        ("autoscalers", read_or(R["hpa"], hpas, "HorizontalPodAutoscalers")),
+        ("services", read_or(R["services"], services, "services")),
+        ("exposed_by", sorted(set(exposed)) + ["unknown: %s not read" % what for res, what in
+                                               ((R["ingress"], "Ingresses"), (R["routes"], "Routes")) if res.status == "unknown"]),
+        ("replication_facts", facts), ("depends_on", sorted(set(depends))),
+        ("scheduled_backups", backups_of(ns, cr_names | {aname})),
+        ("volume_snapshots", sum(r["snapshots"] for r in group if isinstance(r["snapshots"], int))),
+    ]))
+for r in rows:
+    if r["copy"] or r["product_own"]:
+        r["application"], r["application_type"] = "-", "-"
+for r in rows:
+    r.pop("_cr_refs", None)
+inv["applications"] = APPLICATIONS if R["pvc"].ok else R["pvc"].reason
+
+# What the cluster does not answer, each question once.
+QUESTIONS = []
+
+
+def ask(q, subjects):
+    if subjects:
+        QUESTIONS.append(collections.OrderedDict([("question", q), ("about", sorted(set(subjects))[:50]), ("count", len(set(subjects)))]))
+
+
+_repl = [a for a in APPLICATIONS if (a["replicas"] or 0) > 1 or a["type"] == "operator resource"]
+_named = lambda xs: ["%s/%s" % (a["namespace"], a["name"]) for a in xs]
+ask("Which member is primary and how many replicas are in sync right now?",
+    _named([a for a in _repl if not a["leader"] and not any("sync" in k.lower() for k in a["replication_facts"])]))
+ask("Replication factor, minimum in sync and quorum: how many members may stop at once?",
+    _named([a for a in _repl if not any(re.search(r"factor|insync|quorum|synchron|syncReplica", k, re.I) for k in a["replication_facts"])]))
+ask("Is there a recent, tested backup, and made with what?", _named(APPLICATIONS))
+ask("Write rate, allowed downtime and owner of the application?", _named(APPLICATIONS))
+ask("Which clients use it from inside the cluster? Client configuration is not read.", _named([a for a in APPLICATIONS if a["services"]]))
+ask("Who uses these claims? Not in use now does not mean unused: do not delete on this evidence.",
+    ["%s/%s" % (r["namespace"], r["name"]) for r in LIVE if r["explanation"]["not_in_use"]])
+ask("Do the NFSv4 ID domains of the nodes and of each SVM match, and are NFSv4 ACLs enabled on the SVM? Neither is readable through the Kubernetes API.",
+    ["%s/%s" % (r["namespace"], r["name"]) for r in LIVE if "ReadWriteMany" in r["access_modes"] and r["volume_mode"] != "Block"])
+if not R["pvc"].ok:
+    QUESTIONS.append(collections.OrderedDict([
+        ("question", "unknown: which questions stay open, because the claims were not read (%s)"
+         % R["pvc"].reason), ("about", []), ("count", 0)]))
+inv["open_questions"] = QUESTIONS
+
 
 
 # optional, bounded file counts
 def count_files(row):
+    if row["volume_mode"] == "Block":
+        return "unknown: raw block volume, it has no files"
     pods = [p for p in row["_pods"] if (p.get("status") or {}).get("phase") == "Running"]
     if not pods:
-        return "unknown: no running pod mounts it"
+        return "unknown: the pods could not be read" if R["pods"].status == "unknown" \
+            else "unknown: no running pod mounts it"
     p = pods[0]
     spec = p.get("spec") or {}
     vol = next((v.get("name") for v in spec.get("volumes") or []
@@ -5521,7 +9337,11 @@ def count_files(row):
     for c in spec.get("containers") or []:
         for vm in c.get("volumeMounts") or []:
             if vm.get("name") == vol:
-                cmd = "find '%s' -xdev -type f 2>/dev/null | head -n %d | wc -l" % (vm.get("mountPath"), COUNT_CAP)
+                if "'" in vm.get("mountPath"):
+                    return "unknown: the mount path cannot be quoted"
+                # Nothing is hidden: find's own errors and its exit status come
+                # back, or a count of 0 would also mean "there is no find here".
+                cmd = "{ find '%s' -xdev -type f; echo \"rc=$?\" >&2; } | head -n %d | wc -l" % (vm.get("mountPath"), COUNT_CAP)
                 rc, out, err = kc(["exec", "-n", row["namespace"], meta(p).get("name"), "-c", c.get("name"),
                                    "--", "sh", "-c", cmd], COUNT_TIMEOUT)
                 if err == "timeout":
@@ -5532,13 +9352,22 @@ def count_files(row):
                     n = int(out.strip())
                 except ValueError:
                     return "unknown: no find in the container"
-                return {"files": n, "capped": n >= COUNT_CAP, "cap": COUNT_CAP,
-                        "method": "find -xdev -type f | head -n %d | wc -l, read-only, in the running pod" % COUNT_CAP}
+                status = re.findall(r"^rc=(\d+)$", err, re.M)
+                said = [x.strip() for x in err.splitlines() if re.search(r"\bfind\b", x)]
+                capped = n >= COUNT_CAP
+                failed = not capped and (bool(said) or (status[-1:] or ["?"])[0] != "0")
+                if failed and not n:
+                    return "unknown: find failed (%s)" % (said[0][:80] if said else "exit status %s" % (status[-1:] or ["not reported"])[0])
+                found = {"files": n, "capped": capped, "cap": COUNT_CAP,
+                         "method": "find -xdev -type f | head -n %d | wc -l, read-only, in the running pod" % COUNT_CAP}
+                if failed:
+                    found["at_least"] = "find could not read all of the volume"
+                return found
     return "unknown: the mount path was not found in the pod spec"
 
 
 if COUNT_FILES:
-    todo = sorted(rows, key=lambda r: -(r["used_bytes"] if isinstance(r["used_bytes"], (int, float)) else 0))
+    todo = sorted(rows, key=lambda r: -(r["requested_bytes"] if isinstance(r["requested_bytes"], (int, float)) else 0))
     say("   counting files (bounded: %ds and %d files per claim, at most %d claims)" % (COUNT_TIMEOUT, COUNT_CAP, COUNT_MAX))
     for i, r in enumerate(todo):
         if i >= COUNT_MAX:
@@ -5546,8 +9375,19 @@ if COUNT_FILES:
             continue
         say("   [files %d/%d] %s/%s" % (i + 1, min(len(todo), COUNT_MAX), r["namespace"], r["name"]))
         r["file_count"] = count_files(r)
+EXEC_OK = next((x["answer"] for x in perms if x["check"].startswith("create pods/exec")), "") != "no"
+for r in rows:
+    if isinstance(r["file_count"], str) and r["file_count"].startswith("unknown: not measured"):
+        if r["volume_mode"] == "Block":
+            r["file_count"] = "unknown: raw block volume, it has no files"
+        elif not any((p.get("status") or {}).get("phase") == "Running" for p in r["_pods"]):
+            r["file_count"] = "unknown: the pods could not be read" if R["pods"].status == "unknown" \
+                else "unknown: no running pod mounts it, it cannot be counted without creating one"
+        elif not EXEC_OK:
+            r["file_count"] = "unknown: not measured, and --count-files needs pods/exec, which is not permitted"
 for r in rows:
     r.pop("_pods", None)
+    r.pop("_ex", None)
 
 # ── 6c. the owner columns of the CSV, and what a person reads about them ────
 # The CSV was written by section C with `unknown` in these columns. Here the
@@ -5555,7 +9395,15 @@ for r in rows:
 # customer sends back and the JSON say the same thing.
 OWNER_COLUMNS = (("operator", "operator"), ("operatorSupported", "operator_supported"),
                  ("olmCsv", "olm_csv"), ("gitops", "gitops"), ("helmRelease", "helm_release"),
-                 ("platform", "platform"), ("route", "route"), ("destNameNote", "destination_name_note"))
+                 ("platform", "platform"), ("route", "route"), ("destNameNote", "destination_name_note"),
+                ("claimState", "claimState"), ("createdBy", "createdBy"), ("controlChain", "controlChain"),
+                ("certainty", "certainty"), ("evidence", "evidence"), ("copyOf", "copyOf"),
+                ("replicas", "replicas"), ("leader", "leader"), ("storageClassSetIn", "storageClassSetIn"),
+                ("argoRepo", "argoRepo"), ("argoPath", "argoPath"), ("pod_controller", "pod_controller"),
+                ("customResource", "customResource"), ("snapshots", "snapshots"),
+                ("application", "application"), ("applicationType", "applicationType"),
+                ("gitRepo", "gitRepo"), ("gitPath", "gitPath"),
+                ("servesClaims", "servesClaims"))
 OUT_CSV = os.environ.get("TP_CSV", "")
 CSV_WHY = None
 if OUT_CSV and os.path.exists(OUT_CSV):
@@ -5565,7 +9413,20 @@ if OUT_CSV and os.path.exists(OUT_CSV):
             table = list(_csv.reader(fh))
         head = table[0] if table else []
         idx = {c: head.index(c) for c, _ in OWNER_COLUMNS if c in head}
-        by_claim = {(r["namespace"], r["name"]): r["owner"] for r in rows}
+        by_claim = {}
+        for r in rows:
+            e = r["explanation"]
+            by_claim[(r["namespace"], r["name"])] = dict(
+                r["owner"], claimState=e["state"], createdBy=e["created_by"], controlChain=e["chain_text"],
+                certainty=e["certainty"], evidence=" | ".join(e["evidence"][:6]),
+                copyOf="%s: %s" % (r["copy"]["tool"], r["copy"]["of"]) if r["copy"] else "-",
+                replicas="-" if r["replicas"] is None else str(r["replicas"]), leader=r["leader"],
+                storageClassSetIn=r["storage_class_set_in"], argoRepo=r["argo_repo"], argoPath=r["argo_path"],
+                pod_controller=r["pod_controller"], customResource=r["custom_resource"], snapshots=str(r["snapshots"]),
+                application=r.get("application", "-"), applicationType=r.get("application_type", "-"),
+                gitRepo=r["git_repo"], gitPath=r["git_path"],
+                servesClaims=first_ten(r["serves_claims"]) or "-")
+        rowmap = {(r["namespace"], r["name"]): r for r in rows}
         if idx and "namespace" in head and "claim" in head:
             ni, ci = head.index("namespace"), head.index("claim")
             for line in table[1:]:
@@ -5575,10 +9436,40 @@ if OUT_CSV and os.path.exists(OUT_CSV):
                 for col, k in OWNER_COLUMNS:
                     if col in idx and idx[col] < len(line):
                         line[idx[col]] = own[k]
+                row_ = rowmap[(line[ni], line[ci])]
+                at = {c: head.index(c) for c in ("size", "holder", "ownerKind", "cutover", "tridentBackend") if c in head}
+                if "size" in at and qty(line[at["size"]]) is not None:
+                    line[at["size"]] = "%sGi" % ("%.2f" % (qty(line[at["size"]]) / GIB)).rstrip("0").rstrip(".")
+                if "holder" in at and line[at["holder"]] == "-" and "/" in row_["workload"] and not row_["copy"]:
+                    line[at["holder"]] = row_["workload"].split(" ")[0]
+                    line[at["ownerKind"]] = row_["workload"].split("/")[0]
+                if "cutover" in at and (line[at["cutover"]] in ("-", "unknown") or row_["product_own"] or row_["copy"]
+                                        or row_["serves_claims"] or row_["owner"]["route"].startswith(("not migrated", "not in use"))):
+                    line[at["cutover"]] = row_["cutover"]
+                if "tridentBackend" in at and row_.get("trident_backend"):
+                    line[at["tridentBackend"]] = row_["trident_backend"]
+                LOOSE[0] = needs_custom(row_)
+                for i, column in enumerate(head):
+                    # "-" is the answer for a class that is not Trident's.
+                    if column == "tridentBackend" and not_trident(row_["storage_class"]):
+                        continue
+                    if column == "operatorSupported" and "operator" in head \
+                            and "/" in line[head.index("operator")] \
+                            and line[head.index("operator")].partition("/")[0] not in SUP_KINDS:
+                        continue
+                    if i < len(line):
+                        line[i] = masked(line[i], column)
+                        # An owner that is named is named: no tail on it.
+                        named_ = column in ("operator", "operatorSupported") and "operator" in head \
+                            and "/" in line[head.index("operator")] and not line[head.index("operator")].startswith("unknown")
+                        if column in CONCLUDED and not named_ and not_read("who", "git") and not line[i].startswith("unknown"):
+                            line[i] = "%s (%s)" % (line[i], not_read("who", "git"))
+            LOOSE[0] = None
             tmp = OUT_CSV + ".tmp"
             with open(tmp, "w", newline="") as fh:
                 fh.write(",".join(table[0]) + "\n")        # the header stays as section C wrote it
-                _csv.writer(fh, quoting=_csv.QUOTE_ALL, lineterminator="\n").writerows(table[1:])
+                _csv.writer(fh, quoting=_csv.QUOTE_ALL, lineterminator="\n").writerows(
+                    [[" ".join(c.splitlines()) for c in line] for line in table[1:]])
             os.replace(tmp, OUT_CSV)
     except Exception as exc:
         CSV_WHY = "the owner columns of %s stay `unknown`: %s" % (OUT_CSV, exc)
@@ -5594,6 +9485,9 @@ for s in L("sts"):
     vcts = (s.get("spec") or {}).get("volumeClaimTemplates") or []
     if not vcts:
         continue
+    if (s.get("spec") or {}).get("replicas") == 0 and not any(
+            sts_for_claim(ns, k[1]) is s for k in map(key, L("pvc")) if k[0] == ns):
+        continue
     ch, last = chain_of(s)
     cr = next((c for c in ch if c["group"] not in CORE_GROUPS), None)
     git = gitops_of(s)
@@ -5601,8 +9495,6 @@ for s in L("sts"):
         manager = "operator: %s.%s/%s" % (cr["kind"], cr["group"], cr["name"])
     elif git["manager"] in ("argocd", "flux-kustomization", "flux-helmrelease"):
         manager = "gitops: %s %s" % (git["manager"], git.get("app", ""))
-    elif git["manager"] == "argocd?":
-        manager = "probably Argo CD: %s (weak sign)" % git.get("app", "")
     elif git["manager"] == "helm":
         manager = "helm release %s (no GitOps tracking)" % git.get("app", "")
     else:
@@ -5665,7 +9557,7 @@ if R["apps"].ok:
             ("sources", [{"kind": src_kind(s), "repo": safe_url(s.get("repoURL")), "path": s.get("path"),
                           "chart": s.get("chart"), "target_revision": s.get("targetRevision")} for s in srcs]),
             ("sync_policy", {"automated": auto is not None, "self_heal": bool((auto or {}).get("selfHeal")),
-                             "prune": bool((auto or {}).get("prune")), "sync_options": pol.get("syncOptions") or []}),
+                             "prune": bool((auto or {}).get("prune")), "sync_options": sync_options(pol.get("syncOptions"))}),
             ("generated_by_applicationset", gen),
             ("is_app_of_apps", kinds_h.get("Application", 0) > 0),
             ("child_applications", kinds_h.get("Application", 0)),
@@ -5785,8 +9677,8 @@ for n in L("nodes"):
         ("usage_memory_bytes", qty(u.get("memory")) if u else why_usage),
         ("usage_cpu_pct", pct(cpu_m(u.get("cpu")), acpu) if u else why_usage),
         ("usage_memory_pct", pct(qty(u.get("memory")), amem) if u else why_usage),
-        ("disk_capacity_bytes", nfs.get("capacityBytes") if st else STATS_ERR.get(nm) or STATS_WHY or "unknown: no node statistics"),
-        ("disk_available_bytes", nfs.get("availableBytes") if st else STATS_ERR.get(nm) or STATS_WHY or "unknown: no node statistics"),
+        ("disk_capacity_bytes", nfs.get("capacityBytes") if st else STATS_ERR.get(nm) or STATS_WHY or ("unknown: the pods could not be read" if R["pods"].status == "unknown" else "unknown: not asked, no claim is mounted there" if nm not in MOUNTING else "unknown: not asked, over the node cap" if nm in NOT_ASKED else "unknown: no node statistics")),
+        ("disk_available_bytes", nfs.get("availableBytes") if st else STATS_ERR.get(nm) or STATS_WHY or ("unknown: the pods could not be read" if R["pods"].status == "unknown" else "unknown: not asked, no claim is mounted there" if nm not in MOUNTING else "unknown: not asked, over the node cap" if nm in NOT_ASKED else "unknown: no node statistics")),
         ("unschedulable", bool((n.get("spec") or {}).get("unschedulable"))),
     ]))
 inv["nodes"] = node_rows if R["nodes"].ok else R["nodes"].reason
@@ -5800,6 +9692,8 @@ if R["cv"].ok and R["cv"].items:
     osv = ((cv.get("status") or {}).get("desired") or {}).get("version")
     cid = (cv.get("spec") or {}).get("clusterID")
     inv["license"]["openshift_cluster_id"] = cid
+elif R["cv"].status == "unknown":
+    inv["license"]["openshift_cluster_id"] = R["cv"].reason
 inv["platform"] = collections.OrderedDict([
     ("kubernetes_version", k8s_version or SECTIONS["k8s_version"].get("reason")),
     ("platform", "openshift" if is_os else ("kubernetes" if R["secapi"].status == "absent" else "unknown: security.openshift.io API not readable")),
@@ -5873,6 +9767,58 @@ inv["trident"] = collections.OrderedDict([
     ("csi_drivers", sorted(meta(d).get("name") for d in L("csidriver")) if R["csidriver"].ok else R["csidriver"].reason),
 ])
 
+# Mount options are free text and an SMB class can carry user= and password=.
+# Only these keep their value. Of any other, only the name is written.
+MOUNT_WITH_VALUE = ("vers", "nfsvers", "minorversion", "proto", "mountproto", "port", "nconnect", "rsize", "wsize",
+                    "timeo", "retrans", "actimeo", "acregmin", "acregmax", "acdirmin", "acdirmax", "lookupcache",
+                    "sec", "file_mode", "dir_mode", "uid", "gid", "cache")
+
+
+def mount_option(text):
+    name, eq, value = str(text).strip().partition("=")
+    name = name.strip()
+    if not eq:
+        return name if re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,30}$", name) else REDACTED
+    if name in MOUNT_WITH_VALUE and re.match(r"^[A-Za-z0-9.]{1,20}$", value):
+        return "%s=%s" % (name, value)
+    return "%s=%s" % (name, REDACTED)
+
+
+sc_view = [collections.OrderedDict([
+    ("name", n), ("provisioner", s_.get("provisioner")), ("reclaim_policy", s_.get("reclaimPolicy")),
+    ("mount_options", [mount_option(o) for part in s_.get("mountOptions") or [] for o in str(part).split(",")]),
+    ("parameters", collections.OrderedDict((k, v) for k, v in (s_.get("parameters") or {}).items()
+                                           if k in ("backendType", "storagePools", "selector", "fsType", "sanType",
+                                                    "csi.storage.k8s.io/fstype", "nasType", "provisioningType",
+                                                    "snapshots", "clones", "encryption", "media")))])
+    for n, s_ in SC.items()]
+inv["storage_classes"] = sc_view if R["sc"].ok else R["sc"].reason
+
+
+def listed(res, view):
+    return [view(x) for x in res.items] if res.ok else res.say("not installed")
+
+
+def datasource_view(d):
+    src = (d.get("spec") or {}).get("source") or {}
+    ref = src.get("pvc") or src.get("snapshot") or {}
+    return collections.OrderedDict([("namespace", key(d)[0]), ("name", key(d)[1]),
+                                    ("source_kind", "pvc" if src.get("pvc") else "snapshot" if src.get("snapshot") else "unknown"),
+                                    ("source", "%s/%s" % (ref.get("namespace") or key(d)[0], ref.get("name")) if ref else "-")])
+
+
+inv["images_and_snapshots"] = collections.OrderedDict([
+    ("data_sources", listed(R["datasources"], datasource_view)),
+    ("data_import_crons", listed(R["importcrons"], lambda d: collections.OrderedDict([
+        ("namespace", key(d)[0]), ("name", key(d)[1]), ("data_source", (d.get("spec") or {}).get("managedDataSource")),
+        ("schedule", (d.get("spec") or {}).get("schedule"))]))),
+    ("volume_snapshots", listed(R["snapshots"], lambda v: collections.OrderedDict([
+        ("namespace", key(v)[0]), ("name", key(v)[1]),
+        ("source_claim", ((v.get("spec") or {}).get("source") or {}).get("persistentVolumeClaimName")),
+        ("ready", (v.get("status") or {}).get("readyToUse"))]))),
+    ("note", "snapshots and golden images are not volumes of an application: a claim copy does not carry them"),
+])
+
 # ── 12. network and deployment ──────────────────────────────────────────────
 PUBLIC = ("docker.io", "quay.io", "ghcr.io", "registry.k8s.io", "k8s.gcr.io", "gcr.io", "mcr.microsoft.com",
           "registry.redhat.io", "registry.access.redhat.com", "public.ecr.aws", "docker.elastic.co", "gitlab.com")
@@ -5908,6 +9854,8 @@ if not R["pods"].ok:
     darksite = R["pods"].reason
 elif not hosts:
     darksite = "unknown: no pod images to judge from"
+elif public_hosts and not mirrors and "unknown" in (R["idms"].status, R["icsp"].status):
+    darksite = "unknown: the image mirror rules were not read, pods pull from public registries (%s)" % ", ".join(public_hosts[:4])
 elif public_hosts and not mirrors:
     darksite = "not evident: pods pull from public registries (%s)" % ", ".join(public_hosts[:4])
 elif mirrors:
@@ -5994,37 +9942,149 @@ inv["engine_data"] = "from TP_DATA_ENGINES in tp-pre.sh"
 
 # ── 14. headline numbers ────────────────────────────────────────────────────
 num = lambda v: isinstance(v, (int, float))
-unknown_sections = [(n, s) for n, s in SECTIONS.items() if s["status"] == "unknown"]
-big = [r for r in rows if num(r["requested_bytes"]) and r["requested_bytes"] >= BIG_PVC_BYTES]
-big_used = [r for r in rows if num(r["used_bytes"]) and r["used_bytes"] >= BIG_PVC_BYTES]
+unknown_sections = [(n, s) for n, s in SECTIONS.items() if s["status"] == "unknown" and not n.startswith("cr_")]
+big = [r for r in LIVE if num(r["requested_bytes"]) and r["requested_bytes"] >= BIG_PVC_BYTES]
 many_inodes = [r for r in rows if num(r["inodes_used"]) and r["inodes_used"] >= MANY_FILES]
 many_found = [r for r in rows if isinstance(r["file_count"], dict) and r["file_count"]["files"] >= MANY_FILES]
-combo = [r for r in rows if r["combo_candidate"]]
+combo = [r for r in LIVE if r["combo_candidate"]]
 unk_used = [r for r in rows if not num(r["used_bytes"])]
 unk_files = [r for r in rows if not num(r["inodes_used"]) and not isinstance(r["file_count"], dict)]
 hot = [n for n in node_rows if num(n.get("requests_cpu_pct")) and (n["requests_cpu_pct"] >= WARN_PCT or (num(n.get("requests_memory_pct")) and n["requests_memory_pct"] >= WARN_PCT))]
 over = [n for n in node_rows if num(n.get("requests_cpu_pct")) and (n["requests_cpu_pct"] >= OVER_PCT or (num(n.get("requests_memory_pct")) and n["requests_memory_pct"] >= OVER_PCT))]
+NODES_WHY = None if R["nodes"].ok and R["pods"].ok else (R["nodes"].reason or R["pods"].reason)
 ks = next((p for p in perms if p["check"].startswith("get namespaces/kube-system")), {})
 kube_system_ok = bool(ksuid)
 a_kinds = collections.Counter(k for a in argo_apps for k in set(a["source_kinds"]))
+# A counter that depends on a read that did not happen is never a number: it
+# says what was not read.
+def unread_of(*names):
+    for n in names:
+        if R[n].status == "unknown":
+            return R[n].reason
+    return None
+
+
+def counted(value, *whys):
+    return next((w for w in whys if w), value)
+
+
+PVC_WHY = unread_of("pvc") or (None if R["pvc"].ok else R["pvc"].reason)
+COPY_WHY = PVC_WHY or unread_of(*WORKLOAD_READS)
+_h = holder_unread()
+IDLE_WHY = PVC_WHY or unread_of("pods") or ("unknown: %s" % _h if _h else None)   # a count needs every namer read
+SMB_WHY = PVC_WHY or unread_of("pv", "sc")
+STATS_SHORT = None
+if rows and not (node_names and len(STATS) == len(MOUNTING)):
+    STATS_SHORT = STATS_WHY or ("unknown: %d of %d nodes with mounted claims gave statistics" % (len(STATS), len(MOUNTING))
+                                if node_names else (R["nodes"].reason or "unknown: no node statistics"))
+FIND_WHY = None
+if rows and not COUNT_FILES:
+    FIND_WHY = "unknown: files were not counted, --count-files counts them through pods/exec"
+else:
+    _failed = [r for r in rows if isinstance(r["file_count"], str) and r["volume_mode"] != "Block"
+               and "no running pod" not in r["file_count"]]
+    if _failed:
+        FIND_WHY = "unknown: %d claim(s) could not be counted (%s), %d counted have over 1 M files" % (
+            len(_failed), _failed[0]["file_count"].replace("unknown: ", ""), len(many_found))
+RISK_INODES = counted(len(many_inodes), PVC_WHY, STATS_SHORT)
+RISK_FIND = counted(len(many_found), PVC_WHY, FIND_WHY)
+RISK_COMBO = counted(len(combo), PVC_WHY, unread_of("pods"))
+RISK_SMB = counted(len(smb_rows), SMB_WHY)
+
 inv["risks"] = collections.OrderedDict([
     ("pvcs", len(rows) if R["pvc"].ok else R["pvc"].reason),
     ("pvcs_requested_over_1_tib", len(big) if R["pvc"].ok else R["pvc"].reason),
-    ("pvcs_used_over_1_tib", len(big_used)),
-    ("pvcs_used_unknown", len(unk_used)),
-    ("pvcs_over_1m_files_by_kubelet_inodes", len(many_inodes)),
-    ("pvcs_over_1m_files_by_find", len(many_found)),
-    ("pvcs_file_count_unknown", len(unk_files)),
-    ("pvcs_combo_candidates", len(combo)),
-    ("pvcs_smb", len(smb_rows)),
-    ("nodes_over_70_pct_requests", len(hot)), ("nodes_over_80_pct_requests", len(over)),
+    ("pvcs_used_unknown", len(unk_used) if R["pvc"].ok else R["pvc"].reason),
+    ("copies_not_counted", counted(len(COPIES), COPY_WHY)),
+    ("own_volumes_not_counted", counted(sum(1 for r in rows if r["product_own"]), PVC_WHY)),
+    ("claims_serving_other_claims", counted(sum(1 for r in rows if r["serves_claims"]),
+                                            PVC_WHY, unread_of("pods", "services", "pv"))),
+    ("pvcs_not_in_use", counted(sum(1 for r in LIVE if r["explanation"]["not_in_use"]), IDLE_WHY)),
+    ("pvcs_over_1m_files_by_kubelet_inodes", RISK_INODES),
+    ("pvcs_over_1m_files_by_find", RISK_FIND),
+    ("pvcs_file_count_unknown", counted(len(unk_files), PVC_WHY)),
+    ("pvcs_combo_candidates", RISK_COMBO),
+    ("pvcs_smb", RISK_SMB),
+    ("nodes_over_70_pct_requests", len(hot) if NODES_WHY is None else NODES_WHY),
+    ("nodes_over_80_pct_requests", len(over) if NODES_WHY is None else NODES_WHY),
     ("kube_system_readable", kube_system_ok),
     ("sections_unknown", len(unknown_sections)),
 ])
 
-json.dump(inv, open(OUT_JSON, "w"), indent=1, default=str)
+# ── 14b. no label value leaves under a key that is not known ────────────────
+# Labels, selectors, node selectors, affinity, tolerations and spread
+# constraints carry the customer's own words. One pass over the WHOLE document,
+# so no view can be forgotten. The same exact keys as the CSV keep their value.
+LABEL_KEEP = frozenset((
+    "app", "app.kubernetes.io/name", "app.kubernetes.io/instance", "app.kubernetes.io/component",
+    "app.kubernetes.io/part-of", "app.kubernetes.io/managed-by", "app.kubernetes.io/version", "helm.sh/chart",
+    "trident-port.io/role", "trident-port.io/root-claim", "kubernetes.io/hostname", "kubernetes.io/os",
+    "kubernetes.io/arch"))
+OMITTED = "<omitted>"
+LABEL_MAPS = ("labels", "matchLabels", "nodeSelector", "commonLabels")
+
+
+def label_map(d):
+    return collections.OrderedDict((k, v if k in LABEL_KEEP else OMITTED) for k, v in d.items())
+
+
+def strip_labels(node):
+    """In place: a copy of the whole document doubled the memory of a large
+    cluster."""
+    if isinstance(node, dict):
+        # {key, operator, values} of a selector or an affinity term, and
+        # {key, value, effect} of a toleration.
+        if "key" in node and ("values" in node or "value" in node or "operator" in node) and node["key"] not in LABEL_KEEP:
+            if "values" in node:
+                node["values"] = [OMITTED for _ in node["values"] or []]
+            if "value" in node:
+                node["value"] = OMITTED
+        for k, v in node.items():
+            if k in LABEL_MAPS and isinstance(v, dict) and not (k == "nodeSelector" and "nodeSelectorTerms" in v):
+                node[k] = label_map(v)
+            elif k == "selector" and isinstance(v, str):
+                node[k] = OMITTED
+            elif k == "selector" and isinstance(v, dict) and v and all(isinstance(x, str) for x in v.values()):
+                node[k] = label_map(v)
+            else:
+                strip_labels(v)
+    elif isinstance(node, list):
+        for x in node:
+            strip_labels(x)
+
+
+strip_labels(inv)
+written = masked_inventory(inv)
+json.dump(written, open(OUT_JSON, "w"), indent=1, default=str)
+# The summary counts with the values as they are and shows these.
+AS_WRITTEN = dict(((r["namespace"], r["name"]), r) for r in written["pvcs"]) if isinstance(written["pvcs"], list) else {}
+
+
+def as_written(r):
+    return AS_WRITTEN.get((r["namespace"], r["name"]), r)
+
 
 # ── 15. the summary a person reads ──────────────────────────────────────────
+def why_no_count(claims):
+    groups = collections.Counter()
+    for r in claims:
+        fc = r["file_count"] if isinstance(r["file_count"], str) else ""
+        if r["volume_mode"] == "Block":
+            groups["raw block, no files"] += 1
+        elif "pods could not be read" in fc:
+            groups["unknown, the pods could not be read"] += 1
+        elif "no running pod" in fc:
+            groups["no running pod mounts them"] += 1
+        elif "pods/exec" in fc or "exec failed" in fc:
+            groups["pods/exec not permitted or failed"] += 1
+        elif "not measured" in fc:
+            groups["not measured, --count-files measures them"] += 1
+        else:
+            groups["other, see file_count"] += 1
+    return ", ".join("%d %s" % (v, k) for k, v in groups.most_common())
+
+
+
 md = []
 add = md.append
 add("# Trident Port pre-engagement summary — %s" % (CTX or "cluster"))
@@ -6038,33 +10098,51 @@ risks = []
 if not R["pvc"].ok:
     risks.append("**Claims could not be read**: %s" % R["pvc"].reason)
 else:
-    risks.append("%d PVC > 1 TiB requested (%d > 1 TiB used)%s" % (len(big), len(big_used),
-                 "; used is unknown for %d claim(s)" % len(unk_used) if unk_used else ""))
-    risks.append("%d PVC with more than 1 M files (kubelet inodes: %d; find: %d)%s" % (
-        len(set(map(id, many_inodes)) | set(map(id, many_found))), len(many_inodes), len(many_found),
-        "; file count unknown for %d claim(s) -- re-run with --count-files" % len(unk_files) if unk_files else ""))
-    risks.append("%d PVC candidates for block mode (Combo) -- live-sync may not keep up (heuristic: image, operator, size, not measured)" % len(combo))
-    if smb_rows:
-        risks.append("%d SMB/CIFS claim(s) -- another route" % len(smb_rows))
+    risks.append("%d PVC > 1 TiB provisioned" % len(big))
+    for r in rows:
+        if r["serves_claims"] and not r["product_own"]:
+            risks.append("**%s/%s serves %d other claim(s): stopping it stops them**, move those claims first: %s" % (
+                r["namespace"], r["name"], len(r["serves_claims"]), first_ten(r["serves_claims"])))
+    if unread_of("pods", "services", "pv"):
+        risks.append("Whether a claim serves other claims: %s" % unread_of("pods", "services", "pv"))
+    if COPIES:
+        risks.append("%d copies of this product or of backup tools (%s provisioned) are listed apart and not counted" % (
+            len(COPIES), human(sum(r["requested_bytes"] for r in COPIES if num(r["requested_bytes"])))))
+    _union = len(set(map(id, many_inodes)) | set(map(id, many_found)))
+    risks.append("%s PVC with more than 1 M files (kubelet inodes: %s; find: %s)%s" % (
+        _union if _union or (isinstance(RISK_INODES, int) or isinstance(RISK_FIND, int)) else "unknown",
+        RISK_INODES, RISK_FIND,
+        "; file count unknown for %d claim(s): %s" % (len(unk_files), why_no_count(unk_files)) if unk_files else ""))
+    risks.append("%s PVC candidates for block mode (Combo) -- live-sync may not keep up (heuristic: image, operator, size, not measured)" % RISK_COMBO)
+    if smb_rows or SMB_WHY:
+        risks.append("%s SMB/CIFS claim(s) -- another route" % RISK_SMB)
+    if IDLE_WHY:
+        risks.append("Claims not in use now: %s" % IDLE_WHY)
+    if COPY_WHY:
+        risks.append("Copies of earlier runs: %s, so none is left out of the totals" % COPY_WHY)
 if not kube_system_ok:
     risks.append("**No access to kube-system**: %s -- the licence fingerprint cannot be read" % inv["license"]["kube_system_uid"])
 if R["apps"].ok:
-    risks.append("Argo: %d Applications (%s), %d ApplicationSet, %d app-of-apps, %d automated, %d selfHeal, %d with cascade-delete finalizer" % (
+    risks.append("Argo: %d Applications (%s), %s ApplicationSet, %d app-of-apps, %d automated, %d selfHeal, %d with cascade-delete finalizer" % (
         len(argo_apps), ", ".join("%d %s" % (v, k) for k, v in sorted(a_kinds.items())) or "none",
-        len(argo_sets), sum(1 for a in argo_apps if a["is_app_of_apps"]),
+        len(argo_sets) if R["appsets"].status != "unknown" else "unknown (not read)", sum(1 for a in argo_apps if a["is_app_of_apps"]),
         sum(1 for a in argo_apps if a["sync_policy"]["automated"]), sum(1 for a in argo_apps if a["sync_policy"]["self_heal"]),
         sum(1 for a in argo_apps if a["cascade_delete_finalizer"])))
 else:
     risks.append("Argo: %s" % R["apps"].say("not installed"))
 if R["fx_ks"].ok or R["fx_hr"].ok:
-    risks.append("Flux: %d Kustomizations, %d HelmReleases" % (len(fx_ks), len(fx_hr)))
+    risks.append("Flux: %s Kustomizations, %s HelmReleases" % tuple(
+        len(found) if R[read].status != "unknown" else "unknown (not read)"
+        for found, read in ((fx_ks, "fx_ks"), (fx_hr, "fx_hr"))))
 if R["sts"].ok:
     risks.append("%d StatefulSet(s) with volumeClaimTemplates (%s)" % (len(sts_rows), ", ".join(
         "%d %s" % (v, k) for k, v in collections.Counter(s["managed_by"].split(":")[0].split(" ")[0] for s in sts_rows).items()) or "none"))
 if isinstance(inv["operators"]["unsupported_owning_claims"], list) and inv["operators"]["unsupported_owning_claims"]:
     risks.append("Operators not supported that own claims: " + ", ".join(
         "%s (%d claims)" % (u["kind"], u["claims"]) for u in inv["operators"]["unsupported_owning_claims"]))
-if over or hot:
+if NODES_WHY:
+    risks.append("Node capacity: %s" % (NODES_WHY if NODES_WHY.startswith("unknown") else "unknown: " + NODES_WHY))
+elif over or hot:
     risks.append("Node capacity: %d node(s) at or above 80%% and %d at or above 70%% of allocatable (requests)" % (len(over), len(hot)))
 if is_os and R["scc"].ok and "anyuid" not in sccs:
     risks.append("OpenShift: SCC anyuid is not available")
@@ -6072,9 +10150,53 @@ if unknown_sections:
     risks.append("%d of %d sections came back unknown (reason per section in the table at the end): %s" % (
         len(unknown_sections), len(SECTIONS), ", ".join(n for n, _ in unknown_sections[:24])
         + (", ..." if len(unknown_sections) > 24 else "")))
+_loose_rows = [r for r in rows if not owner_known(r)]
+if CR_UNREAD and _loose_rows:
+    risks.append("%d custom resource type(s) not read, unknown whether one of them names a claim: it matters for the "
+                 "%d claim(s) nothing else explains. --print-clusterrole grants them" % (len(CR_UNREAD), len(_loose_rows)))
+# A count or a list of claims, applications or operators built while a read
+# they come from failed may be short or wrong, and says so.
+_why = not_read("who", "git")
+if _why:
+    risks[:] = [r if "unknown" in r or not re.search(r"candidates|StatefulSet|rphan|perator|pplication|Argo|Flux|serves", r)
+                else "%s (%s)" % (r, _why) for r in risks]
 for r_ in risks:
     add("- " + r_)
 add("")
+IF_STARTED = sorted((r for r in rows if r["explanation"]["named_by"]), key=lambda x: (x["namespace"], x["name"]))
+if IF_STARTED:
+    add("## Not in use now, and named")
+    add("")
+    _h = holder_unread()
+    add("%d claim(s)%s." % (len(IF_STARTED), ", unknown how many more: %s" % _h if _h else ""))
+    add("")
+    add("If one is started before the migration, it needs a window. That stop is not in any total.")
+    add("")
+    add("| Claim | Provisioned | Named by |\n|---|---|---|")
+    for r in IF_STARTED[:200]:
+        size = r["capacity_bytes"] if num(r["capacity_bytes"]) else r["requested_bytes"]
+        add("| %s/%s | %s | %s |" % (r["namespace"], r["name"], human(size) if num(size) else "unknown",
+                                     r["explanation"]["named_by"]))
+    if len(IF_STARTED) > 200:
+        add("")
+        add("(%d more. Every claim is a row of %s)" % (len(IF_STARTED) - 200, OUT_CSV or OUT_JSON))
+    add("")
+IN_TEXT = sorted((r for r in rows if r["explanation"]["in_text"]), key=lambda x: (x["namespace"], x["name"]))
+if IN_TEXT:
+    add("## Not in use now, name found in a text or a status")
+    add("")
+    add("%d claim(s). Check whether it means the claim. If it does and it is started before the migration, it "
+        "needs a window. That stop is not in any total." % len(IN_TEXT))
+    add("")
+    add("| Claim | Provisioned | Found in |\n|---|---|---|")
+    for r in IN_TEXT[:200]:
+        size = r["capacity_bytes"] if num(r["capacity_bytes"]) else r["requested_bytes"]
+        add("| %s/%s | %s | %s |" % (r["namespace"], r["name"], human(size) if num(size) else "unknown",
+                                     r["explanation"]["in_text"]))
+    if len(IN_TEXT) > 200:
+        add("")
+        add("(%d more. Every claim is a row of %s)" % (len(IN_TEXT) - 200, OUT_CSV or OUT_JSON))
+    add("")
 add("## Cluster")
 add("")
 add("| Item | Value |\n|---|---|")
@@ -6082,7 +10204,7 @@ add("| kube-system UID (licence fingerprint) | `%s` |" % inv["license"]["kube_sy
 if inv["license"].get("openshift_cluster_id"):
     add("| OpenShift clusterID | `%s` |" % inv["license"]["openshift_cluster_id"])
 add("| Kubernetes | %s |" % inv["platform"]["kubernetes_version"])
-add("| Platform | %s %s |" % (inv["platform"]["platform"], inv["platform"]["openshift_version"] if osv else ""))
+add("| Platform | %s %s |" % (inv["platform"]["platform"], inv["platform"]["openshift_version"] if inv["platform"]["platform"] == "openshift" else ""))
 add("| SCC anyuid / hostmount-anyuid / privileged | %s / %s / %s |" % (inv["platform"]["scc_anyuid"], inv["platform"]["scc_hostmount_anyuid"], inv["platform"]["scc_privileged"]))
 add("| Trident | %s |" % (inv["trident"]["version"] if inv["trident"]["installed"] is True else
                           ("not installed" if inv["trident"]["installed"] is False else inv["trident"]["installed"])))
@@ -6091,24 +10213,124 @@ add("")
 add("## Claims")
 add("")
 if R["pvc"].ok:
-    tot_req = sum(r["requested_bytes"] for r in rows if num(r["requested_bytes"]))
-    tot_used = sum(r["used_bytes"] for r in rows if num(r["used_bytes"]))
-    add("%d claims, %s requested; used is readable for %d of them (%s)." % (len(rows), human(tot_req), len(rows) - len(unk_used), human(tot_used)))
+    tot_req = sum(r["requested_bytes"] for r in LIVE if num(r["requested_bytes"]))
+    _own = sum(1 for r in rows if r["product_own"])
+    add("%d claims, %s provisioned%s%s." % (len(LIVE), human(tot_req), ", plus %d copies not counted" % len(COPIES) if COPIES else "",
+                                         ", plus %d of Trident Port itself, not migrated" % _own if _own else ""))
     add("")
-    add("| Claim | Requested | Used | Files (inodes) | Class | Mode | Held by | Combo |\n|---|---|---|---|---|---|---|---|")
-    ranked = sorted(rows, key=lambda r: -((r["used_bytes"] if num(r["used_bytes"]) else 0) or (r["requested_bytes"] if num(r["requested_bytes"]) else 0)))
+    add("Occupied is what the kubelet reports after storage efficiency: the copy may move more. It sizes nothing.")
+    add("")
+    add("| Claim | Provisioned | Occupied (info) | Files (inodes) | Class | Mode | Held by | Combo |\n|---|---|---|---|---|---|---|---|")
+    ranked = sorted(LIVE, key=lambda r: -(r["requested_bytes"] if num(r["requested_bytes"]) else 0))
     for r in ranked[:40]:
         fc = r["file_count"]["files"] if isinstance(r["file_count"], dict) else r["inodes_used"]
         add("| %s/%s | %s | %s | %s | %s | %s %s | %s | %s |" % (
             r["namespace"], r["name"], human(r["requested_bytes"]), human(r["used_bytes"]) if num(r["used_bytes"]) else "unknown",
-            fc if num(fc) else "unknown", r["storage_class"], ",".join(ACCESS.get(m, m) for m in r["access_modes"]), r["volume_mode"],
-            r["workload"], "yes" if r["combo_candidate"] else ""))
+            ("at least %s" % fc if isinstance(r["file_count"], dict) and (r["file_count"].get("at_least") or r["file_count"].get("capped"))
+             else fc) if num(fc) else "unknown", r["storage_class"], ",".join(ACCESS.get(m, m) for m in r["access_modes"]), r["volume_mode"],
+            as_written(r)["workload"],
+            "yes" if r["combo_candidate"] else (as_written(r)["combo_candidate"] or "")))
     if len(ranked) > 40:
         add("")
-        add("(%d more in the raw file)" % (len(ranked) - 40))
+        add("(%d more claims. Every claim is a row of %s)" % (len(ranked) - 40, OUT_CSV or OUT_JSON))
 else:
     add(R["pvc"].reason)
 add("")
+if COPIES:
+    add("## Copies left by this product and backup tools: %d" % len(COPIES))
+    add("")
+    add("Not counted as data to migrate.")
+    add("")
+    add("| Claim | Provisioned | Tool | Of |\n|---|---|---|---|")
+    for r in sorted(COPIES, key=lambda x: (x["namespace"], x["name"]))[:200]:
+        add("| %s/%s | %s | %s | %s |" % (r["namespace"], r["name"], human(r["requested_bytes"]), r["copy"]["tool"], r["copy"]["of"]))
+    if len(COPIES) > 200:
+        add("")
+        add("(%d more. Column copyOf of %s)" % (len(COPIES) - 200, OUT_CSV or OUT_JSON))
+    add("")
+img = inv["images_and_snapshots"]
+if any(isinstance(img[k], list) and img[k] for k in ("data_sources", "data_import_crons", "volume_snapshots")):
+    add("## Golden images and snapshots")
+    add("")
+    add("A claim copy does not carry snapshots. Golden images are recreated at the destination.")
+    add("")
+    for k, label in (("data_sources", "DataSource"), ("data_import_crons", "DataImportCron"), ("volume_snapshots", "VolumeSnapshot")):
+        if isinstance(img[k], list):
+            for x in img[k][:100]:
+                add("- %s %s/%s%s" % (label, x["namespace"], x["name"], " from %s" % x["source"] if x.get("source") else
+                                       " of claim %s" % x["source_claim"] if x.get("source_claim") else ""))
+            if len(img[k]) > 100:
+                add("- (%d more %s in %s)" % (len(img[k]) - 100, label, OUT_JSON))
+        else:
+            add("- %s: %s" % (label, img[k]))
+    add("")
+argo_rows = [r for r in rows if r["argo_repo"] != "-"]
+if argo_rows:
+    add("## Argo CD: where each claim comes from")
+    add("")
+    add("| Claim | Repository | Path | StorageClass set in |\n|---|---|---|---|")
+    for r in argo_rows[:300]:
+        add("| %s/%s | %s | %s | %s |" % (r["namespace"], r["name"], r["argo_repo"], r["argo_path"], r["storage_class_set_in"]))
+    if len(argo_rows) > 300:
+        add("")
+        add("(%d more. Columns argoRepo, argoPath, storageClassSetIn of %s)" % (len(argo_rows) - 300, OUT_CSV or OUT_JSON))
+    add("")
+add("## Applications: %s" % (len(APPLICATIONS) if R["pvc"].ok else R["pvc"].reason))
+add("")
+
+
+def shown(v):
+    return ", ".join(str(x) for x in v) if isinstance(v, list) else str(v)
+
+
+for a in sorted(APPLICATIONS, key=lambda x: (x["namespace"], x["name"]))[:200]:
+    add("### %s/%s (%s)" % (a["namespace"], a["name"], a["type"]))
+    add("")
+    add("- claims: %d, %s provisioned, class %s" % (len(a["claims"]), human(a["provisioned_bytes"]), shown(a["storage_classes"])))
+    add("- StorageClass set in: %s" % shown(a["storage_class_set_in"]))
+    if a["replicas"] is not None:
+        add("- replicas: %s%s%s" % (a["replicas"], ", %d ready" % a["pods_ready"] if a["pods_ready"] is not None
+                                    else (", ready unknown (pods not read)" if R["pods"].status == "unknown" else ""),
+                                    ", primary %s" % a["leader"] if a["leader"] else ""))
+    for k, label in (("placement", "placement"), ("pod_disruption_budgets", "PodDisruptionBudget"), ("autoscalers", "autoscaler"),
+                     ("exposed_by", "exposed by"), ("depends_on", "depends on"), ("scheduled_backups", "scheduled backups")):
+        if a[k]:
+            add("- %s: %s" % (label, shown(a[k])))
+    if isinstance(a["services"], list) and a["services"]:
+        add("- services: %s" % ", ".join("%s:%s" % (x["name"], "/".join(str(p_) for p_ in x["ports"])) for x in a["services"]))
+    elif isinstance(a["services"], str):
+        add("- services: %s" % a["services"])
+    if a["replication_facts"]:
+        add("- replication: %s" % ", ".join("%s=%s" % kv for kv in list(a["replication_facts"].items())[:12]))
+    if a["volume_snapshots"]:
+        add("- existing snapshots: %d, they do not travel" % a["volume_snapshots"])
+    add("")
+if len(APPLICATIONS) > 200:
+    add("(%d more applications in %s, key applications)" % (len(APPLICATIONS) - 200, OUT_JSON))
+    add("")
+add("## Questions the cluster does not answer")
+add("")
+for q in QUESTIONS:
+    if not q["count"]:
+        add("- %s" % q["question"])
+        continue
+    add("- %s (%d: %s%s)" % (q["question"], q["count"], ", ".join(q["about"][:6]), ", ..." if q["count"] > 6 else ""))
+if not QUESTIONS:
+    add("none")
+add("")
+flux_rows = [r for r in rows if r["owner"]["gitops"].startswith("flux-")]
+if flux_rows:
+    add("## Flux: where each claim comes from")
+    add("")
+    add("| Claim | Managed by | Repository | Path or chart | StorageClass set in |\n|---|---|---|---|---|")
+    for r in flux_rows[:300]:
+        v = as_written(r)
+        add("| %s/%s | %s | %s | %s | %s |" % (r["namespace"], r["name"], v["owner"]["gitops"], v["git_repo"],
+                                              v["git_path"], v["storage_class_set_in"]))
+    if len(flux_rows) > 300:
+        add("")
+        add("(%d more. Columns gitRepo, gitPath, storageClassSetIn of %s)" % (len(flux_rows) - 300, OUT_CSV or OUT_JSON))
+    add("")
 add("## Who manages each claim")
 add("")
 add("Read from the pods, workloads, Applications and ClusterServiceVersions the collector already lists "
@@ -6130,7 +10352,7 @@ if R["pvc"].ok and rows:
         add("| Claim | Storage class | Operator (kind/name) | Supported | OLM | GitOps | Helm release | Route |")
         add("|---|---|---|---|---|---|---|---|")
         for r in sorted(group, key=lambda x: (x["namespace"], x["name"])):
-            o = r["owner"]
+            o = as_written(r)["owner"]
             add("| %s/%s | %s | %s | %s | %s | %s | %s | %s |" % (
                 r["namespace"], r["name"], r["storage_class"], o["operator"], o["operator_supported"],
                 o["olm_csv"], o["gitops"], o["helm_release"], o["route"]))
@@ -6145,6 +10367,40 @@ if R["pvc"].ok and rows:
     unknown_owner = [r for r in rows if r["owner"]["operator"].startswith("unknown")]
     if unknown_owner:
         add("%d claim(s) have an unknown operator; the reason is in the `operator` column." % len(unknown_owner))
+        add("")
+else:
+    add(R["pvc"].reason)
+    add("")
+add("## What each claim is")
+add("")
+if R["pvc"].ok:
+    states = collections.Counter("not in use now; name found in a text or a status" if r["explanation"]["in_text"]
+                                 else r["explanation"]["state"].split(":")[0].split(" named by ")[0].split(". ")[0] for r in rows)
+    add(", ".join("%d %s" % (v, k) for k, v in states.most_common()) or "no claims")
+    add("")
+    other = [r for r in rows if r["explanation"]["state"] != "mounted"]
+    if other:
+        add("| Claim | State | Created by | Controlled by | Certainty |\n|---|---|---|---|---|")
+        for r in sorted(other, key=lambda x: (x["namespace"], x["name"]))[:200]:
+            e = as_written(r)["explanation"]
+            add("| %s/%s | %s | %s | %s | %s |" % (r["namespace"], r["name"], e["state"], e["created_by"], e["chain_text"], e["certainty"]))
+        if len(other) > 200:
+            add("")
+            add("(%d more. Every claim is a row of %s)" % (len(other) - 200, OUT_CSV or OUT_JSON))
+        add("")
+    unknown_ops = collections.OrderedDict()
+    for r in rows:
+        d = r["explanation"]["operator_detail"]
+        if d and not d["supported"]:
+            unknown_ops.setdefault((d["kind"], d["group"]), [d, 0])[1] += 1
+    if unknown_ops:
+        add("### Operators outside the product list")
+        add("")
+        add("| Kind | Group | CRD | Example resource | Controller | Version | Claims |\n|---|---|---|---|---|---|---|")
+        for (kind, grp), (d, n) in unknown_ops.items():
+            add("| %s | %s | %s | %s | %s/%s (%s) | %s | %d |" % (
+                kind, grp, d["crd"], d["cr"], d["controller"]["namespace"] or "-", d["controller"]["deployment"],
+                d["controller"]["certainty"], d["operator_version"], n))
         add("")
 else:
     add(R["pvc"].reason)
@@ -6172,6 +10428,42 @@ add("| Section | Status | Origin |\n|---|---|---|")
 for n, s in SECTIONS.items():
     add("| %s | %s | `%s` |" % (n, s.get("reason") or s["status"], s["origin"]))
 add("")
+# The same for the cards, the questions and the state counts of the summary.
+# column of a table that holds a conclusion: from which one, per section
+TABLE_FROM = {"## Claims": 6, "## Argo CD": 1, "## Flux": 1, "## Who manages each claim": 2, "## What each claim is": 1}
+_why = not_read("who", "git")
+_from, _head = None, True
+for i_, line_ in enumerate(md):
+    if line_.startswith("## "):
+        _from = next((v for k, v in TABLE_FROM.items() if line_.startswith(k)), None)
+    if not line_.startswith("|"):
+        _head = True
+        continue
+    if _head or set(line_) <= set("|- "):
+        _head = False
+        continue
+    if _from is not None:
+        LOOSE[0] = next((needs_custom(r) for r in rows
+                         if line_.startswith("| %s/%s |" % (r["namespace"], r["name"]))), None)
+        _why = not_read("who", "git")
+        LOOSE[0] = None
+    if _why and _from is not None:
+        cells_ = [c.strip() for c in line_.strip().strip("|").split("|")]
+        owned_ = line_.startswith("| ") and _from == 2 and len(cells_) > 3 and "/" in cells_[2] \
+            and not cells_[2].startswith("unknown")
+        md[i_] = "| %s |" % " | ".join(
+            c if n < _from or c.startswith("unknown") or (owned_ and n in (2, 3)) else "%s (%s)" % (c, _why)
+            for n, c in enumerate(cells_))
+BUILT_FROM = {"## Applications": ("who", "git", "services"), "## Questions": ("who", "git", "services"),
+              "## Operators": ("who", "olm"), "## What each claim is": ("who", "git")}
+_section = None
+for i_, line_ in enumerate(md):
+    if line_.startswith("## "):
+        _section = next((v for k, v in BUILT_FROM.items() if line_.startswith(k)), None)
+    why_ = not_read(*_section) if _section else None
+    counts_ = re.match(r"^\d+ [a-z]", line_)
+    if why_ and "unknown" not in line_ and (line_.startswith(("- ", "### ", "## Applications: ")) or counts_):
+        md[i_] = "%s (%s)" % (line_, why_)
 open(OUT_MD, "w").write("\n".join(md) + "\n")
 
 say("   inventory:  %s" % OUT_JSON)
@@ -6184,6 +10476,10 @@ if R["pvc"].ok:
         len([r for r in rows if r["owner"]["destination_name_note"] != "-"])))
 for r_ in risks[:14]:
     say("   * " + r_.replace("**", ""))
+if R["pvc"].ok:
+    for r in rows:
+        if r["serves_claims"] and not r["product_own"]:
+            say("   %s/%s serves other claims: %s" % (r["namespace"], r["name"], first_ten(r["serves_claims"])))
 TP_INV_PY
 }
 
@@ -6192,7 +10488,8 @@ INV_JSON="tp-pre-${CTX}-${STAMP}.json"
 INV_MD="tp-pre-${CTX}-${STAMP}.md"
 TGZ="tp-pre-${CTX}-${STAMP}.tgz"
 if command -v python3 >/dev/null 2>&1; then
-  tp_inventory || echo "   *** the inventory step failed (rc=$?): send the files that exist anyway ***"
+  tp_inventory || { TP_INV_RC=$?
+    echo "   *** the inventory step failed (rc=$TP_INV_RC): send the files that exist anyway ***"; }
 else
   echo "   unknown: python3 is not installed here, so the machine-readable inventory"
   echo "   and the summary were not produced. Everything above is still valid."
@@ -6270,6 +10567,13 @@ tp_exec_cat() {
 
 tp_block_mirror_probe() {
   _ns=$1; _pod=$2; _c=$3; _node=${4:-}
+  # What the one exec per node already brought, and its failure text.
+  _pf="${TP_RD:-/tmp}/probe/$_pod"
+  if [ -f "$_pf.h" ]; then
+    rm -f "${TP_RD:-/tmp}/tp-exec-why.${TP_RUN:-$$}"
+    [ -f "$_pf.why" ] && cp "$_pf.why" "${TP_RD:-/tmp}/tp-exec-why.${TP_RUN:-$$}"
+    cat "$_pf.h"; return 0
+  fi
   _out=$(tp_exec_sh "$_ns" "$_pod" "$_c" '
     for m in dm_raid dm_mirror; do
       loaded=no
@@ -6303,12 +10607,12 @@ tp_block_mirror_probe() {
     return 0
   fi
   # Last resort, only when asked: a temporary privileged pod on the node.
-  if [ "${TP_NODE_DEBUG:-false}" = true ] && [ "$K" = oc ] && [ -n "$_node" ]; then
+  if [ "${TP_NODE_DEBUG:-false}" = true ] && [ "${TP_CLI:-$K}" = oc ] && [ -n "$_node" ]; then
     _out=$(timeout 90 oc debug "node/$_node" --quiet -- chroot /host sh -c '
       for m in dm_raid dm_mirror; do
         loaded=no; [ -d "/sys/module/$m" ] && loaded=yes
-        present=no
-        modinfo "$(printf "%s" "$m" | tr _ -)" >/dev/null 2>&1 && present=yes
+        present=unknown
+        said=$(modinfo "$(printf "%s" "$m" | tr _ -)" 2>&1) && present=yes || case "$said" in *[Mm]odule*"not found"*) present=no ;; esac
         printf "%s loaded=%s present=%s\n" "$m" "$loaded" "$present"
       done' 2>/dev/null)
     if [ -n "$_out" ]; then printf '%s\n' "$_out"; return 0; fi
@@ -6337,11 +10641,14 @@ if tp_read "the Trident node pods" "$TP_RD/tp-hpods.$TP_RUN" $K get pods -n "$TP
   -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\t"}{.status.phase}{"\n"}{end}'; then
   TP_H_PODS=$(cat "$TP_RD/tp-hpods.$TP_RUN")
 else
+  TP_H_UNREAD=$TP_WHY
   echo "   The nodes were not asked."
 fi
 rm -f "$TP_RD/tp-hpods.$TP_RUN"
 
-if [ -z "$TP_H_PODS" ]; then
+if [ -n "${TP_H_UNREAD:-}" ]; then
+  echo "   unknown: the Trident node pods could not be read, so no node was asked."
+elif [ -z "$TP_H_PODS" ]; then
   echo "   NOT CHECKED — no Trident node pod found (label"
   echo "   app=node.csi.trident.netapp.io, namespace $TP_H_NS). Either Trident"
   echo "   is not installed here yet, or its node plugin is not up; section A"
@@ -6359,8 +10666,16 @@ else
   # normally shares one image — so a sample answers the common case, and
   # every node past the cap is reported as UNMEASURED, never assumed to
   # match the ones that were.
-  TP_H_CAP=20
-  TP_H_SAMPLE=$(echo "$TP_H_RUNNING" | head -"$TP_H_CAP")
+  TP_H_SAMPLE=$TP_H_RUNNING
+  TP_H_MODELS=0
+  if [ -n "${TP_NS_FILE:-}" ] && [ "${TP_H_RUNNING_N:-0}" -gt 100 ] && ! ${TP_ALL_NODES:-false}; then
+    TP_RD_QUIET=1 tp_read "the node documents (to sample the node models)" "$TP_RD/tp-hnodes.$TP_RUN" $K get nodes -o json
+    TP_H_PICK=$(printf '%s\n' "$TP_H_RUNNING" | python3 -I "${TP_NS_FILE:-}" pick "$TP_RD/tp-hnodes.$TP_RUN" false)
+    if [ -n "$TP_H_PICK" ]; then
+      TP_H_MODELS=$(printf '%s\n' "$TP_H_PICK" | head -1 | cut -f3)
+      TP_H_SAMPLE=$(printf '%s\n' "$TP_H_PICK" | tail -n +2)
+    fi
+  fi
   TP_H_SAMPLE_N=$(echo "$TP_H_SAMPLE" | grep -c . || echo 0)
 
   [ "${TP_H_NOT_RUNNING:-0}" -gt 0 ] && {
@@ -6368,10 +10683,14 @@ else
     echo "   reported as unmeasured below, never as unavailable."
   }
   [ "${TP_H_RUNNING_N:-0}" -gt "${TP_H_SAMPLE_N:-0}" ] && {
-    echo "   $TP_H_RUNNING_N node(s) run the plugin and are Running; only the"
-    echo "   first $TP_H_CAP were queried, to bound this run's time. The rest"
-    echo "   are UNMEASURED, not assumed."
+    echo "   $TP_H_SAMPLE_N of $TP_H_RUNNING_N running node(s) were looked at: $TP_H_MODELS node model(s)"
+    echo "   (kubelet, kernel, OS, architecture, pool or instance type), up to 3 of each."
+    echo "   The others are UNMEASURED, not assumed. --all-nodes looks at every one."
   }
+  # One exec per node brings what this section and the next ask, 8 at a time.
+  if [ -n "${TP_NS_FILE:-}" ]; then
+    printf '%s\n' "$TP_H_SAMPLE" | python3 -I "${TP_NS_FILE:-}" probe "$TP_RD/probe" "$TP_H_NS" trident-main "$TP_NODE_DEBUG"
+  fi
 
   TP_H_YES=0; TP_H_NO=0; TP_H_UNKNOWN=0
   while IFS=$'\t' read -r TP_H_POD TP_H_NODE TP_H_PHASE; do
@@ -6420,7 +10739,7 @@ TP_H_LOOP
   [ -n "${TP_H_NEEDS_DEBUG:-}" ] && {
     echo "   The node plugin container has no shell. By hand, per node:"
     echo "     oc debug node/<node> -- chroot /host sh -c 'grep -E \"^(dm_raid|dm_mirror) \" /proc/modules; ls -d /sys/module/dm_raid /sys/module/dm_mirror'"
-    if [ "$K" = oc ]; then
+    if [ "${TP_CLI:-$K}" = oc ]; then
       echo "   Or re-run with --node-debug: it creates a temporary privileged"
       echo "   pod on each node (oc deletes it on exit)."
     fi
@@ -6440,12 +10759,19 @@ fi
 # ============================================================================
 # tp_hostnqn_path_probe <namespace> <pod> <container>
 #
-# Measured on a lab cluster: hostPID: true on the node plugin means its
+# hostPID: true on the node plugin means its
 # usual /host bind mount never happens, so the hostNQN it looks for under
 # /host/etc/nvme/hostnqn is really at /etc/nvme/hostnqn. Upstream Trident bug.
 # Read-only exec, same class of read as tp_block_mirror_probe.
 tp_hostnqn_path_probe() {
   _ns=$1; _pod=$2; _c=$3
+  # What the one exec per node already brought, and its failure text.
+  _pf="${TP_RD:-/tmp}/probe/$_pod"
+  if [ -f "$_pf.i" ]; then
+    rm -f "${TP_RD:-/tmp}/tp-exec-why.${TP_RUN:-$$}"
+    [ -f "$_pf.why" ] && cp "$_pf.why" "${TP_RD:-/tmp}/tp-exec-why.${TP_RUN:-$$}"
+    cat "$_pf.i"; return 0
+  fi
   _out=$(tp_exec_sh "$_ns" "$_pod" "$_c" '
     nvme_dir=no
     [ -d /etc/nvme ] && nvme_dir=yes
@@ -6481,7 +10807,9 @@ echo "   RISK CONDITION is present, before Trident provisions anything over"
 echo "   NVMe-TCP. Definitive answer, once deployed: TridentNode.spec.nqn,"
 echo "   which tp plan already reads and warns on when empty."
 
-if [ -z "${TP_H_PODS:-}" ]; then
+if [ -n "${TP_H_UNREAD:-}" ]; then
+  echo "   unknown: the Trident node pods could not be read, so no node was asked."
+elif [ -z "${TP_H_PODS:-}" ]; then
   echo "   NOT CHECKED — no Trident node pod found (section H already said"
   echo "   why). Nobody could be asked."
 else
@@ -6530,8 +10858,11 @@ else
       elif echo "$TP_I_RAW" | grep -q 'real=yes' && echo "$TP_I_RAW" | grep -q 'hostprefixed=no'; then
         printf "   %-40s *** hostPID: true -- /etc/nvme/hostnqn exists, /host/etc/nvme/hostnqn does not ***\n" "$TP_I_NODE"
         TP_I_FLAGGED=$((TP_I_FLAGGED + 1))
-      else
+      elif echo "$TP_I_RAW" | grep -q 'hostprefixed=yes'; then
         printf "   %-40s hostPID: true, and /host/etc/nvme/hostnqn exists too -- the convention matches here\n" "$TP_I_NODE"
+      else
+        printf "   %-40s UNKNOWN -- hostPID: true, and there is no hostnqn file in either place\n" "$TP_I_NODE"
+        TP_I_UNKNOWN=$((TP_I_UNKNOWN + 1))
       fi
     fi
   done <<TP_I_LOOP
@@ -6565,7 +10896,7 @@ fi
 tp_hint_bench() {
   cat <<'TP_HINT'
 Want approximate migration times as well?
-  Run: ./tp-pre.sh --bench --dest-sc <your Trident class>
+  Run: bash tp-pre.sh --bench --dest-sc <your Trident class>
   It creates a temporary namespace tp-bench with small volumes in each source
   class and in the destination class, and deletes all of it when it ends.
   It states the space and the time first and asks before it starts.
@@ -6595,14 +10926,14 @@ if $TP_BENCH; then
     rm -f "$TP_RD/tp-trsc.$TP_RUN"
     if ! $TP_TR_OK; then
       echo "   NOT RUN: --bench needs the destination class, and the list of classes could not be read to suggest one."
-      echo "   Run: ./tp-pre.sh --bench --dest-sc <your Trident class>"
+      echo "   Run: bash tp-pre.sh --bench --dest-sc <your Trident class>"
     elif [ -n "$TP_TR" ]; then
       echo "   NOT RUN: --bench needs the destination class. Classes served by Trident here: $TP_TR"
-      echo "   Run: ./tp-pre.sh --bench --dest-sc <one of them>"
+      echo "   Run: bash tp-pre.sh --bench --dest-sc <one of them>"
     else
       echo "   NOT RUN: --bench needs the destination class, and this cluster has no class served by Trident yet."
       echo "   Create the destination backend and its StorageClass first, then run:"
-      echo "   ./tp-pre.sh --bench --dest-sc <that class>"
+      echo "   bash tp-pre.sh --bench --dest-sc <that class>"
     fi
     TP_BENCH_OK=false
   fi
@@ -6613,7 +10944,7 @@ import json, os
 rows = json.load(open(os.environ["TP_J"])).get("pvcs")
 rows = rows if isinstance(rows, list) else []
 print(",".join(sorted({r.get("storage_class") for r in rows
-      if isinstance(r.get("storage_class"), str) and not r["storage_class"].startswith("unknown")
+      if isinstance(r.get("storage_class"), str) and not r["storage_class"].startswith(("unknown", "static PV"))
       and r["storage_class"] != os.environ["TP_D"]})))' 2>/dev/null)
     fi
     if [ -z "$TP_BENCH_SRC" ]; then
@@ -6669,191 +11000,37 @@ echo "  report:  $OUT"
 echo "  csv:     $CSV   (one row per claim, for planning waves)"
 [ -f "$INV_JSON" ] && echo "  json:    $INV_JSON   (the raw inventory)"
 [ -f "$INV_MD" ] && echo "  summary: $INV_MD   (read this first: the risks, on top)"
+echo "  bundle:  $TGZ   (the file to send back, built last from the ones above)"
+echo "  and nothing else was written to this machine."
 # the report is still being flushed through tee; give it a moment, then bundle
 sync; sleep 1
+# From here on nothing goes to the report, so that it can be rewritten.
+exec >&3 2>&1
+sleep 1
+TP_REQUESTS=""
+if [ -s "$TP_RD_DIR/cache/requests.log" ]; then
+  TP_REQUESTS="tp-pre-${CTX}-${STAMP}-requests.log"
+  { echo "# every command this run sent to the cluster through $TP_CLI, in order (ONTAP requests are not listed)"
+    cat "$TP_RD_DIR/cache/requests.log"; } > "$TP_REQUESTS"
+fi
+tp_alias_array "$OUT" "$CSV" "$INV_JSON" "$INV_MD" ${TP_REQUESTS:-} $TP_BENCH_FILES
 TP_BUNDLE=""
-for f in "$OUT" "$CSV" "$INV_JSON" "$INV_MD" $TP_BENCH_FILES; do [ -f "$f" ] && TP_BUNDLE="$TP_BUNDLE $f"; done
+for f in "$OUT" "$CSV" "$INV_JSON" "$INV_MD" ${TP_REQUESTS:-} $TP_BENCH_FILES; do [ -f "$f" ] && TP_BUNDLE="$TP_BUNDLE $f"; done
 # shellcheck disable=SC2086
-if tar czf "$TGZ" $TP_BUNDLE 2>/dev/null; then
+if [ "${TP_ALIAS_FAILED:-0}" = 1 ]; then
+  echo "  *** DO NOT SEND these files: the management address of the array could not be replaced in them. $TGZ was not built. ***"
+elif tar czf "$TGZ" $TP_BUNDLE 2>/dev/null; then
   echo "  SEND:    $TGZ   ($(du -h "$TGZ" | cut -f1))"
+  echo "           Send that file, not a copy of this screen: the screen shows the management address of the array."
 else
   echo "  could not build $TGZ - send the files above one by one"
 fi
-echo "  and nothing else was written to this machine."
 hr
 
 # ============================================================================
-# ============================================================================
-# The destination design is OURS, and it does not go in the report the
-# customer reads. They get the inventory of their own estate; what we would
-# build with it is a proposal, and a proposal shown before it is decided
-# invites a conversation about our internals instead of about their data.
-#
-# IT USED TO BE A THIRD FILE, labelled "INTERNAL. Not for the customer." —
-# written into the working directory of a machine that is theirs. The label
-# was the whole protection, and a label on a file sitting on somebody else's
-# disk protects nothing: the moment it is written, they have it. It is
-# exactly the kind of control this product exists to argue against, one that
-# reads as protection and is not.
-#
-# So it goes to fd 3, which was saved before stdout was teed into the report:
-# it appears on the terminal of whoever is running this, is in neither of the
-# two files, and touches no disk. Everything below the marker can be selected
-# in one go and pasted into the working notes on our side, which is where the
-# destination gets designed — the customer gets the finished plan afterwards,
-# not the reasoning that produced it.
-if $TP_PRINT_INTERNAL; then
-exec 1>&3 2>&3
-{
-echo
-echo "════════ BEGIN INTERNAL — COPY THIS NOW, IT IS NOT ON DISK ══════"
-echo "  INTERNAL — the destination we would build"
-echo "  NOT for the customer. This is a proposal, not an inventory."
-echo "  Printed on this terminal only, and written to no file, because"
-echo "  this machine is theirs."
-echo "════════════════════════════════════════════════════════════════"
-echo
-echo "-- Every shape in the estate, and what can serve it --"
-if $HAVE_JQ && ! $TP_PVC_ALL_OK; then
-  echo "   unknown: the claim list could not be read (see section E), so no shape is given."
-elif $HAVE_JQ; then
-  jq -r '
-    [.items[]? | {
-       sc: (.spec.storageClassName // "-"),
-       mode: (.spec.volumeMode // "Filesystem"),
-       access: (if ((.spec.accessModes // []) | index("ReadWriteMany")) != null
-                then "RWX" elif ((.spec.accessModes // []) | index("ReadOnlyMany")) != null
-                then "ROX" else "RWO" end)
-     }]
-    | group_by([.sc, .mode, .access])[]
-    | "   \(.[0].sc)  \(.[0].mode)/\(.[0].access)  x\(length)  -> " +
-      # The MODE is asked first. Asking about access first said "ontap-nas"
-      # for a Block/RWX claim, which is confidently wrong: a NAS class
-      # cannot serve a raw device at all, whatever its access mode.
-      (if .[0].mode == "Block" and .[0].access == "RWX" then
-         "ontap-san, SHARED RAW LUN — confirm it. Rare, and a NAS class cannot serve it"
-       elif .[0].mode == "Block" then
-         "ontap-san   (a raw device needs a LUN; a NAS class would change its shape)"
-       elif .[0].access == "RWX" then
-         "ontap-nas   (a shared filesystem; SAN cannot serve it)"
-       else
-         "ontap-nas or ontap-san   (either serves RWO Filesystem)"
-       end)' < "$TP_PVC_ALL"
-  echo
-  echo "-- Therefore, the destination classes needed --"
-  jq -r '
-    [.items[]? | {
-       sc: (.spec.storageClassName // "-"),
-       driver: (if (.spec.volumeMode // "Filesystem") == "Block"
-                then "ontap-san"
-                elif ((.spec.accessModes // []) | index("ReadWriteMany")) != null
-                then "ontap-nas" else "ontap-nas" end),
-       bytes: ((.status.capacity.storage // .spec.resources.requests.storage // "0")
-               | capture("(?<n>[0-9.]+)(?<u>[A-Za-z]*)")
-               | (.n | tonumber) * (
-                   if .u == "Ki" then 1024 elif .u == "Mi" then 1048576
-                   elif .u == "Gi" then 1073741824 elif .u == "Ti" then 1099511627776
-                   else 1 end))
-     }]
-    | group_by([.sc, .driver])[]
-    | "   from \(.[0].sc)  ->  one \(.[0].driver) class"
-      + "   (\(length) claims, \((map(.bytes) | add) / 1073741824 | floor) GiB)"' < "$TP_PVC_ALL"
-  echo
-  echo "   One destination class per (source class, driver) pair. That is what"
-  echo "   --sc-map expresses, and it is why they cannot be collapsed: a"
-  echo "   namespace holding both shapes needs both, mapped separately."
-  # An ontap-nas destination is NFS. Where a claim comes from block or SAN, or
-  # is a plain RWO volume, the table above sends it there, and the run refuses
-  # a destination whose NFSv4 id-mapping turns root into nobody. Said once.
-  if jq -e '[.items[]? | select((.spec.volumeMode // "Filesystem") != "Block")] | length > 0' < "$TP_PVC_ALL" >/dev/null 2>&1; then
-    echo
-    echo "   Before an ontap-nas class takes these claims, check its NFSv4 id-mapping."
-    echo "   If the nodes and the SVM use a different id domain, the run refuses and"
-    echo "   says \"root is written as 0 and read back as 99 (nobody)\". Nothing is"
-    echo "   stopped or copied, so it is not dangerous, but the migration does not start."
-    echo "   Check: nfsidmap -d on a node must print the v4-id-domain of the SVM"
-    echo "   (vserver nfs show -vserver <svm> -fields v4-id-domain). Or mount the class"
-    echo "   with NFSv3. An ontap-san class with xfs avoids it, if they have or create"
-    echo "   a SAN backend."
-  fi
-fi
-echo
-echo "-- Block-mirror engine, per node (raw, ours only) --"
-echo "   Section H already told the customer yes/no/unknown. This is WHICH"
-echo "   engine, re-read fresh rather than cached, because a name kept in a"
-echo "   variable from section H is a name one accidental echo away from"
-echo "   the customer's file — recomputed here instead, same as every other"
-echo "   line in this block."
-if [ -n "${TP_H_NS:-}" ] && [ -n "${TP_H_SAMPLE:-}" ]; then
-  while IFS=$'\t' read -r TP_HI_POD TP_HI_NODE TP_HI_PHASE; do
-    [ -n "$TP_HI_POD" ] || continue
-    TP_HI_RAW=$(tp_block_mirror_probe "$TP_H_NS" "$TP_HI_POD" trident-main)
-    echo "   $TP_HI_NODE"
-    if [ -n "$TP_HI_RAW" ]; then
-      echo "$TP_HI_RAW" | sed 's/^/     /'
-    else
-      echo "     (no answer from the node pod)"
-    fi
-  done <<TP_HI_LOOP
-$TP_H_SAMPLE
-TP_HI_LOOP
-else
-  echo "   not checked in this run — section H found no Trident node pod to"
-  echo "   ask (Trident not installed, or its node plugin not up)."
-fi
-echo
-echo "-- Prefixes already in use (the new one must not collide) --"
-TP_PFX=""; TP_PFX_BAD=""
-if tp_read "the TridentBackendConfig list (prefixes)" "$TP_RD/tp-pfx1.$TP_RUN" $K get tbc -n trident -o jsonpath='{range .items[*]}{.spec.storagePrefix}{"\n"}{end}'; then
-  TP_PFX=$(cat "$TP_RD/tp-pfx1.$TP_RUN")
-elif [ $? -eq 1 ]; then
-  TP_PFX_BAD="the TridentBackendConfig list"
-fi
-if tp_read "the tridentctl backend list (prefixes)" "$TP_RD/tp-pfx2.$TP_RUN" $K exec -n trident deploy/trident-controller -c trident-main -- tridentctl get backend -o json; then
-  if $HAVE_JQ; then
-    TP_PFX="$TP_PFX"$'\n'"$(jq -r '.items[]? | select((.config.storagePrefix|type) == "string") | .config.storagePrefix' < "$TP_RD/tp-pfx2.$TP_RUN" 2>/dev/null)"
-  fi
-elif [ $? -eq 1 ]; then
-  TP_PFX_BAD="${TP_PFX_BAD:+$TP_PFX_BAD and }the tridentctl backend list"
-fi
-rm -f "$TP_RD/tp-pfx1.$TP_RUN" "$TP_RD/tp-pfx2.$TP_RUN"
-TP_PFX=$(printf '%s\n' "$TP_PFX" | sed '/^[[:space:]]*$/d' | sort -u)
-if [ -n "$TP_PFX" ]; then echo "$TP_PFX" | sed 's/^/   /'; fi
-if [ -n "$TP_PFX_BAD" ]; then
-  echo "   unknown: $TP_PFX_BAD could not be read, so the prefixes listed above may be incomplete."
-elif [ -z "$TP_PFX" ]; then
-  echo "   (none set; Trident's default applies)"
-fi
-echo
-cat <<'DRAFT'
--- The drafts --
-
-   # One TridentBackendConfig per DRIVER above, not per source class.
-   apiVersion: trident.netapp.io/v1
-   kind: TridentBackendConfig
-   metadata: {name: backend-nas-new, namespace: trident}
-   spec:
-     version: 1
-     backendName: nas-new
-     storageDriverName: ontap-nas          # ontap-san where the table says so
-     managementLIF: <dest-mgmt-lif>
-     dataLIF: <dest-data-lif>
-     svm: <dest-svm>
-     storagePrefix: <new-prefix>_
-     credentials: {name: <secret-name>}
-   ---
-   # One StorageClass per (source class, driver) pair, so --sc-map is
-   # one-to-one and a mixed namespace can send its shapes to different
-   # destinations.
-   apiVersion: storage.k8s.io/v1
-   kind: StorageClass
-   metadata: {name: sc-nas-new}
-   provisioner: csi.trident.netapp.io
-   parameters: {backendType: ontap-nas}
-   reclaimPolicy: Retain                   # Retain, not Delete: the way back
-   allowVolumeExpansion: true
-DRAFT
-echo "════════ END INTERNAL — nothing above this was written down ═════"
-}
-fi
 if [ -n "$TP_RD_DIR" ]; then rm -rf "$TP_RD_DIR"; fi
+if [ "${TP_INV_RC:-0}" -ne 0 ]; then
+  echo
+  echo "*** INCOMPLETE: the inventory step failed (rc=$TP_INV_RC), so there is no JSON and no summary. ***"
+  exit 1
+fi
